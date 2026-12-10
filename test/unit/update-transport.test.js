@@ -170,10 +170,12 @@ test('调用 gh api 读取 Release 列表，且不附加任何凭据', async () 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].command, gh);
   assert.deepEqual(calls[0].args, ['api', '--include', 'repos/haojiesongedu-lgtm/halyard/releases?per_page=30']);
-  const added = Object.keys(calls[0].options.env).filter((key) => !(key in process.env)).sort();
-  assert.deepEqual(added, ['GH_PAGER', 'GH_PROMPT_DISABLED', 'NO_COLOR']);
-  assert.equal(calls[0].options.env.GH_TOKEN, process.env.GH_TOKEN);
-  assert.equal(calls[0].options.env.GITHUB_TOKEN, process.env.GITHUB_TOKEN);
+  const env = calls[0].options.env;
+  assert.equal(env.GH_PAGER, '');
+  assert.equal(env.GH_PROMPT_DISABLED, '1');
+  assert.equal(env.NO_COLOR, '1');
+  assert.equal(env.GH_TOKEN, process.env.GH_TOKEN);
+  assert.equal(env.GITHUB_TOKEN, process.env.GITHUB_TOKEN);
   assert.equal(JSON.stringify(calls[0].args).includes('token'), false);
 });
 
