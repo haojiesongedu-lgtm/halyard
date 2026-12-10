@@ -15,6 +15,8 @@
 
 需要 Node.js 20 以上，以及系统里的 `git`。
 
+如果 `node` 不在 PATH 里：这份目录里已经有一份下载好的 Node v24.24.0（`.toolchain/node`，没有纳入版本库），先执行 `export PATH="$PWD/.toolchain/node/bin:$PATH"` 再运行下面的命令；也可以自己安装 Node 20 以上。
+
 ```sh
 npm install     # 会把 xterm 复制到 src/renderer/vendor，并为 Electron 重建 node-pty
 npm start       # 直接从源码启动
