@@ -7,7 +7,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const { _electron: electron } = require('playwright-core');
 
 const ROOT = path.join(__dirname, '..', '..');
@@ -46,6 +46,69 @@ function tempDir(prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   created.push(dir);
   return dir;
+}
+
+/* ---------------- 更新检查的注入传输 ---------------- */
+// 端到端不联网、不调用真实 gh：更新流程全部走注入的模拟传输，
+// PATH 里放一个一旦被调用就会留下标记的假 gh，最后断言标记不存在。
+
+const GH_SHIM_DIR = tempDir('halyard-e2e-ghshim-');
+const GH_MARKER = path.join(GH_SHIM_DIR, 'gh-was-called');
+fs.writeFileSync(
+  path.join(GH_SHIM_DIR, 'gh'),
+  ['#!/bin/sh', `echo "called: $*" >> "${GH_MARKER}"`, 'echo "gh should never be called in e2e" >&2', 'exit 97', ''].join('\n'),
+  { mode: 0o755 }
+);
+fs.chmodSync(path.join(GH_SHIM_DIR, 'gh'), 0o755);
+
+function writeFixture(dir, name, content) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, `${JSON.stringify(content, null, 2)}\n`);
+  return file;
+}
+
+function ghResponse(status, body) {
+  const text = { 200: 'OK', 403: 'Forbidden', 404: 'Not Found' }[status] || '';
+  return `HTTP/2.0 ${status} ${text}\r\nContent-Type: application/json; charset=utf-8\r\n\r\n${JSON.stringify(body)}`;
+}
+
+function releaseFixture(overrides) {
+  return Object.assign(
+    {
+      tag_name: 'v0.2.0',
+      name: 'Halyard v0.2.0',
+      body: '修复登录跳转；新增桌面更新检查与自动更新。',
+      published_at: '2026-12-11T10:00:00Z',
+      html_url: 'https://github.com/haojiesongedu-lgtm/halyard/releases/tag/v0.2.0',
+      draft: false,
+      prerelease: false,
+      assets: [
+        {
+          name: 'Halyard-0.2.0-mac-arm64.zip',
+          size: 4096,
+          browser_download_url:
+            'https://github.com/haojiesongedu-lgtm/halyard/releases/download/v0.2.0/Halyard-0.2.0-mac-arm64.zip',
+        },
+      ],
+    },
+    overrides || {}
+  );
+}
+
+const UPDATE_DIR = tempDir('halyard-e2e-update-');
+const DEFAULT_FIXTURE = writeFixture(UPDATE_DIR, 'default.json', { releases: [] });
+
+function updateEnv(name, fixture) {
+  return {
+    updateFixture: fixture || DEFAULT_FIXTURE,
+    updateLog: path.join(UPDATE_DIR, `${name}.log`),
+  };
+}
+
+function fixtureCalls(name) {
+  const file = path.join(UPDATE_DIR, `${name}.log`);
+  if (!fs.existsSync(file)) return 0;
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length;
 }
 
 function git(cwd, args) {
@@ -91,9 +154,15 @@ function makeFakeAgentBin(options) {
 }
 
 async function launch(options) {
-  const env = Object.assign({}, process.env, { PATH: options.pathEnv });
+  const env = Object.assign({}, process.env, { PATH: `${GH_SHIM_DIR}:${options.pathEnv}` });
   if (options.noPathFallback) env.HALYARD_NO_PATH_FALLBACK = '1';
   else delete env.HALYARD_NO_PATH_FALLBACK;
+  // 更新检查一律走注入的模拟传输；默认关掉自动检查，让每个步骤的结果可预期。
+  env.HALYARD_E2E = '1';
+  env.HALYARD_UPDATE_FIXTURE = options.updateFixture;
+  env.HALYARD_UPDATE_FIXTURE_LOG = options.updateLog;
+  if (options.backgroundUpdates) delete env.HALYARD_UPDATE_CHECK;
+  else env.HALYARD_UPDATE_CHECK = '0';
   const app = await electron.launch(
     PACKAGED
       ? {
@@ -207,7 +276,7 @@ async function phaseMainFlow() {
   const { container, repo } = makeRepo();
   const fakeBin = makeFakeAgentBin();
   const dataDir = tempDir('halyard-e2e-data-');
-  let ctx = await launch({ userDataDir: dataDir, pathEnv: `${fakeBin}:${process.env.PATH}` });
+  let ctx = await launch(Object.assign({ userDataDir: dataDir, pathEnv: `${fakeBin}:${process.env.PATH}` }, updateEnv('main')));
   let page = ctx.page;
 
   const mainWorktree = { path: '' };
@@ -254,7 +323,7 @@ async function phaseMainFlow() {
   })();
 
   await step('创建绑定新分支的隔离工作区', async () => {
-    await page.click('.sidebar-foot button');
+    await page.click('.sidebar-foot > button');
     await page.waitForSelector('.modal');
     await page.fill('[data-focus-key="wtBranch"]', 'feat/login');
     await page.waitForFunction(() => {
@@ -276,7 +345,7 @@ async function phaseMainFlow() {
   })();
 
   await step('重复分支名给出明确的中文错误', async () => {
-    await page.click('.sidebar-foot button');
+    await page.click('.sidebar-foot > button');
     await page.waitForSelector('.modal');
     await page.fill('[data-focus-key="wtBranch"]', 'feat/login');
     await page.click('.modal .btn-primary');
@@ -472,7 +541,7 @@ async function phaseMainFlow() {
     assert(before.sessions.some((item) => item.state === 'running'), '重启前应有运行中的终端');
     await ctx.app.close();
 
-    ctx = await launch({ userDataDir: dataDir, pathEnv: `${fakeBin}:${process.env.PATH}` });
+    ctx = await launch(Object.assign({ userDataDir: dataDir, pathEnv: `${fakeBin}:${process.env.PATH}` }, updateEnv('main')));
     page = ctx.page;
     await page.waitForSelector('.worktree-row');
     const state = await getState(page);
@@ -503,7 +572,7 @@ async function phaseNoAgent() {
   log('\n阶段二：本机没有可用代理时的提示（PATH 里没有代理命令）');
   const { repo } = makeRepo();
   const dataDir = tempDir('halyard-e2e-noagent-');
-  const { app, page } = await launch({ userDataDir: dataDir, pathEnv: '/usr/bin:/bin', noPathFallback: true });
+  const { app, page } = await launch(Object.assign({ userDataDir: dataDir, pathEnv: '/usr/bin:/bin', noPathFallback: true }, updateEnv('noagent')));
 
   await step('没有代理时顶栏与任务面板都给出提示', async () => {
     await page.fill('[data-focus-key="projectPath"]', repo);
@@ -546,11 +615,16 @@ async function phaseAgentExitsEarly() {
   const { repo } = makeRepo();
   const fakeBin = makeFakeAgentBin({ exitEarly: true });
   const dataDir = tempDir('halyard-e2e-early-');
-  const { app, page } = await launch({
-    userDataDir: dataDir,
-    pathEnv: `${fakeBin}:/usr/bin:/bin`,
-    noPathFallback: true,
-  });
+  const { app, page } = await launch(
+    Object.assign(
+      {
+        userDataDir: dataDir,
+        pathEnv: `${fakeBin}:/usr/bin:/bin`,
+        noPathFallback: true,
+      },
+      updateEnv('early')
+    )
+  );
 
   await step('确认启动后代理提前退出：记录为已退出，终端里没有任务文本', async () => {
     await page.fill('[data-focus-key="projectPath"]', repo);
@@ -602,6 +676,171 @@ async function phaseAgentExitsEarly() {
   await app.close();
 }
 
+/* ---------------- 阶段四：更新 ---------------- */
+
+function appIsSigned() {
+  if (!PACKAGED) return false;
+  const bundle = path.resolve(PACKAGED, '..', '..', '..');
+  const verify = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundle]);
+  if (verify.status !== 0) return false;
+  const info = spawnSync('/usr/bin/codesign', ['-dv', '--verbose=4', bundle]);
+  const text = `${info.stdout || ''}${info.stderr || ''}`;
+  if (/Signature=adhoc/i.test(text) || /\(adhoc/i.test(text)) return false;
+  const team = /^TeamIdentifier=(.*)$/m.exec(text);
+  return Boolean(team && team[1].trim() && team[1].trim() !== 'not set');
+}
+
+async function clickCheckUpdate(page) {
+  await page.click('.update-row button');
+}
+
+async function phaseUpdates() {
+  log('\n阶段四：更新检查与安装门控（注入模拟传输，不联网、不调用真实 gh）');
+  const dir = tempDir('halyard-e2e-updates-');
+  const signed = appIsSigned();
+  const expectMode = signed ? 'updater' : 'download';
+
+  /* 4.1 自动检查 */
+  const autoFixture = writeFixture(dir, 'auto.json', { releases: [releaseFixture()] });
+  const autoData = tempDir('halyard-e2e-upd-auto-');
+  const autoCtx = await launch(
+    Object.assign({ userDataDir: autoData, pathEnv: process.env.PATH, backgroundUpdates: true }, updateEnv('auto', autoFixture))
+  );
+  await step('从源码运行时不自动联网检查；打包产物启动后自动检查一次', async () => {
+    if (PACKAGED) {
+      await autoCtx.page.waitForFunction(
+        () => {
+          const node = document.querySelector('.update-status');
+          return node && node.textContent.includes('新版本');
+        },
+        null,
+        { timeout: 30000 }
+      );
+      const state = await getState(autoCtx.page);
+      assert(state.update.status === 'available', `后台检查结果是 ${state.update.status}`);
+      assert(state.update.manual === false, '应该是后台自动检查');
+      assert(fixtureCalls('auto') >= 1, '模拟传输没有被调用');
+      return `打包产物启动后自动检查到 ${state.update.latest.version}`;
+    }
+    await autoCtx.page.waitForTimeout(13000);
+    const state = await getState(autoCtx.page);
+    assert(state.update.status === 'idle', `源码模式不应该自动检查，实际状态是 ${state.update.status}`);
+    assert(fixtureCalls('auto') === 0, '源码模式不应该发起任何检查');
+    return '源码模式没有发起任何检查';
+  })();
+  await autoCtx.app.close();
+
+  /* 4.2 手动检查的各种状态 */
+  const manualFixture = writeFixture(dir, 'manual.json', { releases: [releaseFixture()] });
+  const dataDir = tempDir('halyard-e2e-upd-');
+  const { app, page } = await launch(
+    Object.assign({ userDataDir: dataDir, pathEnv: process.env.PATH }, updateEnv('manual', manualFixture))
+  );
+
+  await step('手动检查有新版本：提示条给出版本号、更新说明、发布日期和操作按钮', async () => {
+    await clickCheckUpdate(page);
+    await page.waitForSelector('.update-banner', { state: 'visible', timeout: 10000 });
+    const banner = await page.textContent('.update-banner');
+    assert(banner.includes('有新版本 0.2.0'), `提示条里没有版本号：${banner}`);
+    assert(banner.includes('发布于 2026-12-11'), `提示条里没有发布日期：${banner}`);
+    assert(banner.includes('修复登录跳转'), `提示条里没有更新说明：${banner}`);
+
+    const state = await getState(page);
+    assert(state.update.status === 'available', `状态是 ${state.update.status}`);
+    assert(state.update.source === 'fixture', `传输来源是 ${state.update.source}`);
+    assert(state.update.install.mode === expectMode, `安装路径是 ${state.update.install.mode}，期望 ${expectMode}`);
+    assert(state.update.currentVersion === state.app.version, '界面版本和更新检查用的版本不是同一个来源');
+
+    if (expectMode === 'download') {
+      const buttons = await page.locator('.update-banner button').allTextContents();
+      assert(buttons.includes('在 GitHub 下载'), `没有下载入口：${buttons.join('、')}`);
+      assert(!buttons.includes('下载更新'), `未签名时不应该出现更新器下载按钮：${buttons.join('、')}`);
+      assert(!buttons.includes('安装并重启…'), `未签名时不应该出现安装按钮：${buttons.join('、')}`);
+    }
+    const file = await shot(page, '09-update-available.png');
+    return `截图 ${path.basename(file)}；安装路径 ${state.update.install.mode}`;
+  })();
+
+  await step('点「稍后」后提示条收起，状态仍然如实显示有新版本', async () => {
+    await page.click('.update-banner button:has-text("稍后")');
+    await page.waitForFunction(() => {
+      const node = document.querySelector('.update-banner');
+      return node && getComputedStyle(node).display === 'none';
+    });
+    const status = await page.textContent('.update-status');
+    assert(status.includes('发现新版本 0.2.0'), `侧栏状态不对：${status}`);
+    return status.trim();
+  })();
+
+  await step('仓库里只有相同或更旧的版本时显示已是最新', async () => {
+    writeFixture(dir, 'manual.json', {
+      releases: [releaseFixture({ tag_name: 'v0.1.1' }), releaseFixture({ tag_name: 'v0.1.0' })],
+    });
+    await clickCheckUpdate(page);
+    await page.waitForFunction(() => {
+      const node = document.querySelector('.update-status');
+      return node && node.textContent.includes('已是最新');
+    });
+    const state = await getState(page);
+    assert(state.update.status === 'up-to-date', `状态是 ${state.update.status}`);
+    const hidden = await page.evaluate(() => getComputedStyle(document.querySelector('.update-banner')).display);
+    assert(hidden === 'none', '已是最新时不应该出现提示条');
+    const file = await shot(page, '10-update-up-to-date.png');
+    return `截图 ${path.basename(file)}；${state.update.message}`;
+  })();
+
+  await step('检查失败时明确提示失败原因，不静默', async () => {
+    writeFixture(dir, 'manual.json', {
+      kind: 'gh',
+      code: 1,
+      stdout: '',
+      stderr: 'dial tcp: lookup api.github.com: no such host',
+    });
+    await clickCheckUpdate(page);
+    await page.waitForFunction(() => {
+      const node = document.querySelector('.update-status');
+      return node && node.textContent.includes('检查更新失败');
+    });
+    const state = await getState(page);
+    assert(state.update.status === 'failed', `状态是 ${state.update.status}`);
+    const tone = await page.getAttribute('.update-status', 'data-tone');
+    assert(tone === 'bad', `失败状态的语气是 ${tone}`);
+    const detail = await page.textContent('.update-detail');
+    assert(detail.includes('no such host'), `没有显示失败原因：${detail}`);
+    const file = await shot(page, '11-update-failed.png');
+    return `截图 ${path.basename(file)}；${state.update.message}（${state.update.detail}）`;
+  })();
+
+  await step('私有仓库返回 404 时明确提示无访问权限', async () => {
+    writeFixture(dir, 'manual.json', {
+      kind: 'gh',
+      code: 1,
+      stdout: ghResponse(404, { message: 'Not Found', status: '404' }),
+      stderr: 'gh: Not Found (HTTP 404)',
+    });
+    await clickCheckUpdate(page);
+    await page.waitForFunction(() => {
+      const node = document.querySelector('.update-status');
+      return node && node.textContent.includes('没有访问这个仓库的权限');
+    });
+    const state = await getState(page);
+    assert(state.update.status === 'no-access', `状态是 ${state.update.status}`);
+    const file = await shot(page, '12-update-no-access.png');
+    return `截图 ${path.basename(file)}；${state.update.message}`;
+  })();
+
+  await step('整个更新流程走的是注入的模拟传输，没有调用真实 gh', async () => {
+    const calls = fixtureCalls('manual');
+    assert(calls >= 4, `模拟传输只被调用了 ${calls} 次`);
+    assert(!fs.existsSync(GH_MARKER), 'PATH 里的真实 gh 被调用了');
+    const state = await getState(page);
+    assert(state.update.source === 'fixture', `传输来源是 ${state.update.source}`);
+    return `模拟传输被调用 ${calls} 次，真实 gh 没有被调用`;
+  })();
+
+  await app.close();
+}
+
 async function main() {
   fs.mkdirSync(SHOTS, { recursive: true });
   const started = Date.now();
@@ -609,6 +848,12 @@ async function main() {
   const mainFlow = await phaseMainFlow();
   await phaseNoAgent();
   await phaseAgentExitsEarly();
+  await phaseUpdates();
+
+  await step('整个端到端没有调用真实 gh', async () => {
+    assert(!fs.existsSync(GH_MARKER), 'PATH 里的真实 gh 被调用了');
+    return '假 gh 的标记文件不存在';
+  })();
 
   const failed = results.filter((item) => !item.ok);
   log(`\n共 ${results.length} 步，通过 ${results.length - failed.length}，失败 ${failed.length}，耗时 ${((Date.now() - started) / 1000).toFixed(1)}s`);

@@ -38,6 +38,8 @@
       svg('<path d="M8 2.2l1.5 3.9 3.9 1.5-3.9 1.5L8 13l-1.5-3.9L2.6 7.6l3.9-1.5z"/>'),
     info: svg('<circle cx="8" cy="8" r="5.6"/><path d="M8 7.3v3.5M8 5.2v.2"/>'),
     power: svg('<path d="M8 2.6v5.2M4.6 4.9a5 5 0 1 0 6.8 0"/>'),
+    download: svg('<path d="M8 2.6v7.2M4.8 6.8L8 10l3.2-3.2M3.2 13h9.6"/>'),
+    external: svg('<path d="M6.4 3.2H3.4v9.4h9.4V9.6M9.4 2.8h3.8v3.8M13.2 2.8L7.4 8.6"/>'),
   };
 
   ns.icon = function (name, className) {

@@ -2,18 +2,26 @@
 
 const path = require('node:path');
 const os = require('node:os');
-const { app, BrowserWindow, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const { Store } = require('./store');
 const { TerminalManager } = require('./pty');
-const { WorkbenchService, errorPayload } = require('./service');
+const { WorkbenchService, errorPayload, fail } = require('./service');
+const { defaultPathEnv } = require('./agents');
+const { probeSignature } = require('./signature');
+const { UpdateService } = require('./updates');
+const { createGhTransport, createFixtureTransport } = require('./update-transport');
+const { createElectronUpdater } = require('./updater-electron');
+const { isSafeGithubUrl, pickDownloadUrl } = require('./update-url');
 
 const APP_NAME = 'Halyard';
 const APP_TITLE = 'Halyard · 本地开发工作台';
+const UPDATE_REPO = { owner: 'haojiesongedu-lgtm', repo: 'halyard' };
 
 app.setName(APP_NAME);
 
 let mainWindow = null;
 let service = null;
+let updates = null;
 
 function send(channel, payload) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -22,8 +30,14 @@ function send(channel, payload) {
   contents.send(channel, payload);
 }
 
+function snapshot() {
+  const state = service.snapshot();
+  state.update = updates ? updates.state() : null;
+  return state;
+}
+
 function broadcastState() {
-  send('halyard:state:changed', service.snapshot());
+  send('halyard:state:changed', snapshot());
 }
 
 function createWindow() {
@@ -52,10 +66,25 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 }
 
+async function openUpdateDownload(payload) {
+  const latest = updates.state().latest;
+  if (!latest) throw fail('UPDATE_NOT_AVAILABLE', '还没有可下载的版本。', '先检查更新。');
+  const target = payload && payload.target === 'asset' ? 'asset' : 'release';
+  const url = pickDownloadUrl(latest, target);
+  if (!url) {
+    throw fail('UPDATE_ASSET_MISSING', '这个版本没有可下载的安装包。', '请在 Release 页面上手动下载。');
+  }
+  if (!isSafeGithubUrl(url)) {
+    throw fail('UPDATE_URL_INVALID', '下载地址不是 github.com 上的 https 链接，已取消打开。', url);
+  }
+  await shell.openExternal(url);
+  return { ok: true, url };
+}
+
 async function dispatch(method, payload) {
   switch (method) {
     case 'state':
-      return { ok: true, state: service.snapshot() };
+      return { ok: true, state: snapshot() };
     case 'project.choose': {
       const result = await dialog.showOpenDialog(mainWindow, {
         title: '选择 Git 仓库目录',
@@ -101,6 +130,16 @@ async function dispatch(method, payload) {
       return service.previewHandoff(payload);
     case 'handoff.start':
       return service.startHandoff(payload);
+    case 'update.check':
+      return { ok: true, update: await updates.check({ manual: true }) };
+    case 'update.open':
+      return openUpdateDownload(payload);
+    case 'update.download':
+      return updates.download();
+    case 'update.installPreview':
+      return updates.installPreview();
+    case 'update.install':
+      return updates.install(payload);
     default:
       return { ok: false, error: { code: 'UNKNOWN_METHOD', message: `未知的操作：${method}`, detail: '' } };
   }
@@ -120,13 +159,47 @@ function registerIpc() {
   });
 }
 
+function appBundlePath() {
+  // .../Halyard.app/Contents/MacOS/Halyard → .../Halyard.app
+  return path.resolve(process.execPath, '..', '..', '..');
+}
+
+function createUpdateTransport() {
+  // 端到端测试用注入的模拟传输：不联网、不调用真实 gh。
+  if (process.env.HALYARD_E2E === '1' && process.env.HALYARD_UPDATE_FIXTURE) {
+    return createFixtureTransport({
+      fixtureFile: process.env.HALYARD_UPDATE_FIXTURE,
+      logFile: process.env.HALYARD_UPDATE_FIXTURE_LOG || '',
+    });
+  }
+  return createGhTransport({ repo: UPDATE_REPO, pathEnv: defaultPathEnv() });
+}
+
 function bootstrap() {
   const store = new Store(path.join(app.getPath('userData'), 'workbench.json')).load();
   const terminals = new TerminalManager({ store });
+  const version = app.getVersion();
   service = new WorkbenchService({
     store,
     terminals,
-    appInfo: { name: APP_NAME, version: app.getVersion(), title: APP_TITLE, home: os.homedir() },
+    appInfo: { name: APP_NAME, version, title: APP_TITLE, home: os.homedir() },
+  });
+
+  const packaged = app.isPackaged;
+  updates = new UpdateService({
+    currentVersion: version,
+    repo: UPDATE_REPO,
+    transport: createUpdateTransport(),
+    packaged,
+    // 从源码运行时默认不做后台联网检查；手动「检查更新」仍然可用。
+    // HALYARD_UPDATE_CHECK=0 可以关掉打包产物的自动检查。
+    background: packaged && process.env.HALYARD_UPDATE_CHECK !== '0',
+    probeSignature: () => probeSignature({ appPath: appBundlePath(), packaged }),
+    createUpdater: packaged ? (options) => createElectronUpdater(Object.assign({ pathEnv: defaultPathEnv() }, options)) : null,
+    listRunningSessions: () => service.runningSessions(),
+    beforeInstall: async () => {
+      service.shutdown();
+    },
   });
 
   service.on('changed', broadcastState);
@@ -136,12 +209,15 @@ function bootstrap() {
     store.loadWarning = `保存本地记录失败：${err && err.message ? err.message : err}`;
     broadcastState();
   });
+  updates.on('changed', broadcastState);
 
   service.bootstrap();
   service.refreshAgents().catch(() => {});
   if (store.data.project) {
     service.refreshWorktrees().catch(() => {});
   }
+  updates.prepare().catch(() => {});
+  updates.start();
   registerIpc();
 }
 
@@ -164,6 +240,7 @@ if (!gotLock) {
   });
 
   app.on('before-quit', () => {
+    if (updates) updates.stop();
     if (service) service.shutdown();
   });
 

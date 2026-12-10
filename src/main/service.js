@@ -333,6 +333,19 @@ class WorkbenchService extends EventEmitter {
     return { ok: true, session: record, started: true, worktreePath: wt.path };
   }
 
+  /** 当前真正还在运行的会话：安装更新前要列出来给用户确认。 */
+  runningSessions() {
+    return this.store.data.sessions
+      .filter((session) => this.terminals.isAlive(session.id))
+      .map((session) => ({
+        id: session.id,
+        kind: session.kind,
+        title: session.title || (session.kind === 'agent' ? '代理' : '终端'),
+        worktreePath: session.worktreePath,
+        startedAt: session.startedAt,
+      }));
+  }
+
   async refreshAgents() {
     const project = this.store.data.project;
     this.agents = await detectAgents({ cwd: project ? project.mainRepo : process.cwd() });

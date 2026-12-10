@@ -21,6 +21,7 @@
     modal: null,
     draft: {},
     openingProject: false,
+    dismissedUpdate: '',
   };
 
   const el = {};
@@ -180,11 +181,148 @@
     if (!ui.data) return;
     const focus = captureFocus();
     renderTopbar();
+    renderUpdateBanner();
     renderSidebar();
     renderCenter();
     renderTasks();
     renderModal();
     restoreFocus(focus);
+  }
+
+  /* ---------------- 更新 ---------------- */
+
+  function updateState() {
+    return (ui.data && ui.data.update) || null;
+  }
+
+  function appVersion() {
+    return (ui.data && ui.data.app && ui.data.app.version) || '';
+  }
+
+  function updateTone(status) {
+    if (status === 'available') return 'accent';
+    if (status === 'up-to-date') return 'ok';
+    if (status === 'checking' || status === 'idle' || status === 'no-release') return 'idle';
+    return 'bad';
+  }
+
+  function updateIcon(status) {
+    if (status === 'checking') return 'refresh';
+    if (status === 'available') return 'spark';
+    if (status === 'up-to-date') return 'check';
+    if (status === 'idle' || status === 'no-release') return 'info';
+    return 'alert';
+  }
+
+  function formatDate(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    const pad = (num) => String(num).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
+  function shortenNotes(text) {
+    const value = String(text || '').trim();
+    return value.length > 400 ? `${value.slice(0, 400)}…` : value;
+  }
+
+  function updateActions(update) {
+    const latest = update.latest;
+    const mode = update.install ? update.install.mode : 'download';
+    const download = update.download || { state: 'idle' };
+    const actions = [];
+
+    if (mode === 'updater') {
+      if (download.state === 'downloaded') {
+        actions.push(
+          h('button', { class: 'btn btn-primary', onclick: openInstallModal }, iconEl('power'), '安装并重启…')
+        );
+      } else if (download.state === 'downloading') {
+        actions.push(
+          h('button', { class: 'btn btn-primary', disabled: true }, iconEl('refresh'), `正在下载 ${download.percent}%`)
+        );
+      } else {
+        actions.push(
+          h('button', { class: 'btn btn-primary', onclick: downloadUpdate }, iconEl('download'), '下载更新')
+        );
+      }
+    } else {
+      actions.push(
+        h('button', { class: 'btn btn-primary', onclick: () => openUpdateDownload('asset') }, iconEl('download'), '在 GitHub 下载')
+      );
+    }
+    actions.push(
+      h('button', { class: 'btn btn-outline', onclick: () => openUpdateDownload('release') }, iconEl('external'), '打开发布页')
+    );
+    actions.push(h('button', { class: 'btn', onclick: () => dismissUpdate(latest.version) }, '稍后'));
+    return actions;
+  }
+
+  function renderUpdateBanner() {
+    clear(el.updateBanner);
+    const update = updateState();
+    const latest = update && update.latest;
+    const visible = Boolean(update && update.status === 'available' && latest && ui.dismissedUpdate !== latest.version);
+    el.updateBanner.style.display = visible ? 'flex' : 'none';
+    if (!visible) return;
+
+    const mode = update.install ? update.install.mode : 'download';
+    const body = h('div', { class: 'body' });
+    body.appendChild(
+      h(
+        'div',
+        { class: 'title' },
+        iconEl('spark'),
+        h('span', { text: `有新版本 ${latest.version}` }),
+        formatDate(latest.publishedAt) ? h('span', { class: 'meta', text: `发布于 ${formatDate(latest.publishedAt)}` }) : null
+      )
+    );
+    if (latest.notes) body.appendChild(h('div', { class: 'notes', text: shortenNotes(latest.notes) }));
+    if (mode !== 'updater') {
+      const reason = (update.install && update.install.reason) || '当前不能自动安装更新。';
+      body.appendChild(h('div', { class: 'meta', text: `${reason}请在 GitHub 下载后手动替换应用。` }));
+    }
+    if (update.download && update.download.state === 'failed') {
+      body.appendChild(h('div', { class: 'meta', dataset: { tone: 'bad' }, text: update.download.message }));
+    }
+
+    el.updateBanner.appendChild(iconEl('download', 'icon icon-lg'));
+    el.updateBanner.appendChild(body);
+    el.updateBanner.appendChild(h('div', { class: 'actions' }, updateActions(update)));
+  }
+
+  function renderUpdateBlock() {
+    const update = updateState();
+    const block = h('div', { class: 'update-block' });
+    const checking = Boolean(update && update.status === 'checking');
+    block.appendChild(
+      h(
+        'div',
+        { class: 'update-row' },
+        h('span', { class: 'update-version', text: appVersion() ? `版本 ${appVersion()}` : '版本未知' }),
+        h(
+          'button',
+          { class: 'btn btn-outline btn-small', disabled: checking, onclick: checkUpdate },
+          iconEl('refresh'),
+          checking ? '正在检查…' : '检查更新'
+        )
+      )
+    );
+    if (!update) return block;
+    block.appendChild(
+      h(
+        'div',
+        { class: 'update-status', dataset: { tone: updateTone(update.status) } },
+        iconEl(updateIcon(update.status)),
+        h('span', { text: update.message || '' })
+      )
+    );
+    if (update.detail) block.appendChild(h('div', { class: 'update-detail', text: update.detail }));
+    if (update.status === 'available' && update.install && update.install.detail) {
+      block.appendChild(h('div', { class: 'update-detail', text: update.install.detail }));
+    }
+    return block;
   }
 
   /* ---------------- 顶栏 ---------------- */
@@ -342,6 +480,7 @@
         data().busy.creatingWorktree ? '正在创建…' : '新建工作区'
       )
     );
+    foot.appendChild(renderUpdateBlock());
     el.sidebar.appendChild(foot);
   }
 
@@ -935,6 +1074,7 @@
     const modal = h('div', { class: 'modal' });
     if (ui.modal.type === 'worktree') buildWorktreeModal(modal);
     else if (ui.modal.type === 'handoff') buildHandoffModal(modal);
+    else if (ui.modal.type === 'update-install') buildInstallModal(modal);
     backdrop.appendChild(modal);
     el.modalRoot.appendChild(backdrop);
   }
@@ -1102,6 +1242,58 @@
   function closeModal() {
     ui.modal = null;
     render();
+  }
+
+  function buildInstallModal(modal) {
+    const state = ui.modal;
+    modal.appendChild(h('h2', { text: '安装更新并重启' }));
+    modal.appendChild(
+      h('p', {
+        class: 'desc',
+        text: '确认后应用会先结束下面这些终端、保存工作台状态，然后安装更新并重启。取消则什么都不做。',
+      })
+    );
+    if (state.error) {
+      modal.appendChild(
+        h(
+          'div',
+          { class: 'error-box' },
+          h('div', { text: state.error.message }),
+          state.error.detail ? h('div', { class: 'detail', text: state.error.detail }) : null
+        )
+      );
+    }
+    if (state.loading) {
+      modal.appendChild(h('p', { class: 'desc', text: '正在读取运行中的终端…' }));
+    } else if (!state.running.length) {
+      modal.appendChild(h('div', { class: 'inline-note', text: '现在没有运行中的终端。' }));
+    } else {
+      const list = h('div', { class: 'session-list' });
+      for (const session of state.running) {
+        list.appendChild(
+          h(
+            'div',
+            { class: 'session-item' },
+            iconEl(session.kind === 'agent' ? 'spark' : 'terminal'),
+            h('span', { class: 'truncate', text: session.title || '终端' }),
+            h('span', { class: 'faint truncate', text: shortPath(session.worktreePath, home()) })
+          )
+        );
+      }
+      modal.appendChild(h('div', { class: 'field' }, h('label', { text: `将被终止的会话（${state.running.length}）` }), list));
+    }
+    modal.appendChild(
+      h(
+        'div',
+        { class: 'modal-actions' },
+        h('button', { class: 'btn', onclick: closeModal }, '取消'),
+        h(
+          'button',
+          { class: 'btn btn-primary', disabled: state.loading || state.submitting, onclick: submitInstall },
+          state.submitting ? '正在安装…' : '确认安装并重启'
+        )
+      )
+    );
   }
 
   /* ---------------- 操作 ---------------- */
@@ -1353,6 +1545,77 @@
     render();
   }
 
+  /* ---------------- 更新操作 ---------------- */
+
+  async function checkUpdate() {
+    ui.dismissedUpdate = '';
+    const res = await call('update.check');
+    if (!res.ok) {
+      showError(res.error);
+      return res;
+    }
+    const update = res.update;
+    if (ui.data) {
+      ui.data.update = update;
+      render();
+    }
+    if (update.status === 'checking') return res;
+    const tone = updateTone(update.status) === 'bad' ? 'bad' : 'info';
+    const detail = update.detail ? `（${update.detail}）` : '';
+    toast(`${update.message}${tone === 'bad' ? detail : ''}`, tone);
+    return res;
+  }
+
+  async function openUpdateDownload(target) {
+    const res = await call('update.open', { target });
+    if (!res.ok) {
+      showError(res.error);
+      return res;
+    }
+    toast('已在浏览器里打开下载页面。', 'info');
+    return res;
+  }
+
+  async function downloadUpdate() {
+    const res = await call('update.download');
+    if (!res.ok) showError(res.error);
+    return res;
+  }
+
+  function dismissUpdate(version) {
+    ui.dismissedUpdate = version;
+    render();
+  }
+
+  async function openInstallModal() {
+    ui.modal = { type: 'update-install', running: [], loading: true, error: null, submitting: false };
+    render();
+    const res = await call('update.installPreview');
+    if (!ui.modal || ui.modal.type !== 'update-install') return;
+    ui.modal.loading = false;
+    if (res.ok) ui.modal.running = res.running || [];
+    else ui.modal.error = res.error;
+    render();
+  }
+
+  async function submitInstall() {
+    const state = ui.modal;
+    if (!state || state.submitting) return;
+    state.submitting = true;
+    state.error = null;
+    render();
+    const res = await call('update.install', { confirmed: true });
+    if (!ui.modal || ui.modal !== state) return;
+    state.submitting = false;
+    if (!res.ok) {
+      state.error = res.error;
+      render();
+      return;
+    }
+    ui.modal = null;
+    render();
+  }
+
   /* ---------------- 启动 ---------------- */
 
   function buildSkeleton() {
@@ -1360,6 +1623,7 @@
     clear(root);
 
     el.topbar = h('div', { class: 'topbar' });
+    el.updateBanner = h('div', { class: 'update-banner' });
     el.sidebar = h('aside', { class: 'sidebar' });
     el.placeholder = h('div', { class: 'placeholder-slot' });
     el.wsHead = h('div', { class: 'ws-head' });
@@ -1386,6 +1650,7 @@
     body.appendChild(el.tasks);
 
     root.appendChild(el.topbar);
+    root.appendChild(el.updateBanner);
     root.appendChild(body);
     root.appendChild(el.toasts);
     root.appendChild(el.modalRoot);

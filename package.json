@@ -1,6 +1,6 @@
 {
   "name": "halyard-workbench",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Halyard — 本地单人开发工作台：Git worktree、真实 PTY 终端、任务记录与手动交接",
   "main": "src/main/index.js",
@@ -17,6 +17,7 @@
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
+    "electron-updater": "^6.8.11",
     "node-pty": "^1.1.0"
   },
   "devDependencies": {

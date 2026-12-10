@@ -79,7 +79,7 @@ textarea {
 
 .app {
   display: grid;
-  grid-template-rows: 40px minmax(0, 1fr);
+  grid-template-rows: 40px auto minmax(0, 1fr);
   height: 100vh;
 }
 
@@ -476,6 +476,140 @@ textarea {
 
 .sidebar-foot {
   padding: var(--s3) var(--s4) 0;
+}
+
+/* ---------- 更新 ---------- */
+
+.update-block {
+  margin-top: var(--s3);
+  padding-top: var(--s3);
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+
+.update-version {
+  font-size: var(--fs-xs);
+  color: var(--faint);
+}
+
+.update-status {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s1);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.update-status[data-tone='ok'] {
+  color: var(--ok);
+}
+
+.update-status[data-tone='accent'] {
+  color: var(--accent);
+}
+
+.update-status[data-tone='bad'] {
+  color: var(--danger);
+}
+
+.update-detail {
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--faint);
+  overflow-wrap: anywhere;
+}
+
+.update-banner {
+  display: none;
+  align-items: flex-start;
+  gap: var(--s3);
+  padding: var(--s3) var(--s4);
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--line);
+}
+
+.update-banner > .icon-lg {
+  color: var(--accent);
+  margin-top: 2px;
+}
+
+.update-banner .body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+.update-banner .title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+  font-size: var(--fs-base);
+  font-weight: 600;
+}
+
+.update-banner .title .icon {
+  color: var(--accent);
+  align-self: center;
+}
+
+.update-banner .meta {
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.update-banner .meta[data-tone='bad'] {
+  color: var(--danger);
+}
+
+.update-banner .notes {
+  font-size: var(--fs-sm);
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 96px;
+  overflow-y: auto;
+}
+
+.update-banner .actions {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  flex: none;
+}
+
+.modal .session-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+.modal .session-item {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: var(--fs-sm);
+}
+
+.modal .session-item .faint {
+  margin-left: auto;
+  font-size: var(--fs-xs);
+  max-width: 260px;
 }
 
 .inline-note {

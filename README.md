@@ -4,6 +4,8 @@
 
 首版只做本地：不联网、不做云同步、不做多人协作、不做远端执行、不做自动化流水线。应用不会自动启动任何代理，交接必须由你确认后才会发生；确认之后应用只启动代理，不会往终端里写任何内容。
 
+唯一的联网行为是更新检查：它只在你本机已经有 `gh` 登录的前提下，通过 `gh` 命令读这个仓库的 Release，不会保存、写入或打印任何凭据。
+
 ## 功能
 
 - **Git worktree**：打开一个已有仓库，列出它的全部 worktree（路径、分支、状态），可以新建一个绑定到新分支的隔离工作区。分支重名、目录不是仓库、创建失败都会给出明确的中文提示。
@@ -43,6 +45,75 @@ open "build/Halyard-darwin-arm64/Halyard.app"
 
 `--arch=x64` 可以打 Intel 版本（`node scripts/build.js --arch=x64`）。应用图标由 `scripts/make-icon.js` 现场生成，不依赖外部素材。
 
+`npm run build` 只打包，**不做签名，也不做公证**，脚本里没有任何密钥。
+
+## 签名与发布资产
+
+签名和公证在打包之后单独做，命令可以重复执行：
+
+```sh
+npm run build
+codesign --force --deep --options runtime --timestamp \
+  --sign "Developer ID Application: <你的名字> (<TEAMID>)" \
+  "build/Halyard-darwin-arm64/Halyard.app"
+codesign --verify --deep --strict --verbose=2 "build/Halyard-darwin-arm64/Halyard.app"
+xcrun notarytool submit "build/Halyard-darwin-arm64/Halyard.app" --wait \
+  --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
+xcrun stapler staple "build/Halyard-darwin-arm64/Halyard.app"
+node scripts/release-assets.js
+```
+
+`node scripts/release-assets.js` 生成两份需要上传到 Release 的资产（`dist/` 目录，不进版本库）：
+
+- `Halyard-<version>-mac-<arch>.zip` — 用 `/usr/bin/ditto -c -k --sequesterRsrc --keepParent` 压缩的 `.app`
+- `latest-mac.yml` — electron-updater 读取的清单（版本、文件名、sha512、大小、发布日期）
+
+签名与公证要用到的**真实**环境变量名（按你实际使用的工具而定，仓库里不保存任何值）：
+
+| 变量 | 用途 |
+|---|---|
+| `APPLE_ID` | 公证用的 Apple 账号 |
+| `APPLE_APP_SPECIFIC_PASSWORD` | 该账号的 App 专用密码 |
+| `APPLE_TEAM_ID` | 开发者团队 ID |
+| `APPLE_API_KEY` / `APPLE_API_KEY_ID` / `APPLE_API_ISSUER` | 改用 App Store Connect API Key 公证时使用 |
+| `CSC_LINK` / `CSC_KEY_PASSWORD` | 用 electron-builder 做签名时的身份文件与私钥密码 |
+| `GH_TOKEN` / `GITHUB_TOKEN` | 发布 Release 时使用；**应用自身不读取它们做更新检查** |
+
+## 更新检查
+
+- **版本号来源**：界面显示的版本和更新检查用的是同一个值（`package.json` 的 `version`，运行时取 `app.getVersion()`）。
+- **检查时机**：打包产物启动约 10 秒后自动检查一次，之后每 6 小时检查一次。侧栏底部的「检查更新」随时可以手动检查；手动检查一定有可见反馈。
+- **从源码运行**：默认不做后台联网检查（手动检查仍然可用）。`HALYARD_UPDATE_CHECK=0` 可以关掉打包产物的自动检查。
+- **检查方式**：只调用本机已有的 `gh`（`gh api --include repos/<owner>/<repo>/releases?per_page=30`），复用你现有的 gh 登录；应用不附带、不写入、不打印任何 token。
+- **状态**：检查中、已是最新、发现新版本、仓库还没有发布、检查失败（网络等）、本机没有 gh、gh 未登录、没有访问权限（404/403）。失败和无权限都会在侧栏底部如实显示，不会静默。
+- **版本比较**：去掉前缀 `v` 的语义化版本比较，`0.1.10 > 0.1.9`；相同即最新，更旧的不提示；草稿和预发布不参与「最新」。
+- **有新版本时**：窗口顶部出现一条非侵入的提示条，给出版本号、更新说明、发布日期和操作按钮；点「稍后」收起后，侧栏状态仍然如实显示有新版本。
+
+## 安装门控
+
+只有当前运行的是**通过 codesign 校验、且不是 ad-hoc** 的 macOS 应用时，才允许走 Electron 受信任的更新机制下载并安装。探测用的是真实的 `codesign --verify --deep --strict` 加 `codesign -dv --verbose=4`（探测结果可以注入，只用于测试）。
+
+| 探测结果 | 行为 |
+|---|---|
+| 已签名（Developer ID，有 Team ID） | 提示条给「下载更新」；下载只在你点击时开始；安装和重启需要你再次确认 |
+| 未签名、ad-hoc、校验失败、探测本身失败、从源码运行 | 绝不下载、绝不替换应用、绝不调用安装或重启；只给「在 GitHub 下载」和「打开发布页」 |
+| 已签名但拿不到 gh 凭据 | 退回「在 GitHub 下载」 |
+
+- 打开外部链接前会校验：必须是 `https`，且主机是 `github.com`，否则拒绝打开。
+- 安装确认弹层会列出将被结束的运行中终端会话；取消就什么都不做。
+- 签名路径的凭据只在内存里用一次：不写磁盘、不写日志、不传给渲染进程。
+- **任何情况下都不会静默替换未签名的应用。**
+
+### 有签名之后还要重新验证什么
+
+这台机器没有 Developer ID，签名路径只做过注入测试，下面这些必须在真实签名产物上再跑一遍：
+
+1. 门控给出的是「下载更新」而不是「在 GitHub 下载」（`codesign --verify --deep --strict` 通过、`Signature=Developer ID`、有 `TeamIdentifier`）。
+2. electron-updater 能从私有仓库读到 `latest-mac.yml` 并下载 zip（资产齐全、gh 登录可用）。
+3. 下载进度显示正确；安装确认弹层在有运行中终端时会列出这些会话；确认后能完成安装并重启。
+4. 重启后原有的恢复逻辑仍然正常（项目、工作区、任务、交接记录、已退出的终端）。
+5. 回归：未签名构建仍然只给 GitHub 下载入口，绝不下载或替换。
+
 ## 测试
 
 ```sh
@@ -51,7 +122,9 @@ npm run test:e2e             # 端到端：真实 Electron 窗口走完整流程
 HALYARD_E2E_APP="$PWD/build/Halyard-darwin-arm64/Halyard.app/Contents/MacOS/Halyard" npm run test:e2e   # 同一套流程跑在打包产物上
 ```
 
-端到端脚本用系统临时目录里的临时 Git 仓库和一个假代理命令，不会碰你的真实仓库。第一个阶段验证交接的三种情况：确认启动后等待 3 秒终端里也没有任务文本和回车、用户自己把任务文本粘贴进终端后代理能收到、代理启动后提前退出时记录为已退出。第二个阶段通过 `HALYARD_NO_PATH_FALLBACK=1` 和一个干净的 `PATH` 模拟「本机没有可用代理」。第三个阶段用一个启动后立刻退出的假代理验证「如实记录已退出」。
+端到端脚本用系统临时目录里的临时 Git 仓库和一个假代理命令，不会碰你的真实仓库。第一个阶段验证交接的三种情况：确认启动后等待 3 秒终端里也没有任务文本和回车、用户自己把任务文本粘贴进终端后代理能收到、代理启动后提前退出时记录为已退出。第二个阶段通过 `HALYARD_NO_PATH_FALLBACK=1` 和一个干净的 `PATH` 模拟「本机没有可用代理」。第三个阶段用一个启动后立刻退出的假代理验证「如实记录已退出」。第四个阶段验证更新检查与安装门控。
+
+更新阶段通过注入模拟传输运行：`HALYARD_E2E=1` 加 `HALYARD_UPDATE_FIXTURE=<json 文件>` 让应用改用模拟传输，`HALYARD_UPDATE_FIXTURE_LOG=<文件>` 记录每次调用，`HALYARD_UPDATE_CHECK=0` 关掉自动检查以保证结果可复现。脚本还会在 `PATH` 最前面放一个假的 `gh`：如果应用真的调用了 `gh`，标记文件就会出现，测试会失败。因此这一阶段不联网，也不会调用真实的 `gh`。
 
 ## 代理探测
 
