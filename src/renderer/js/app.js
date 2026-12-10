@@ -268,7 +268,7 @@
     if (!visible) return;
 
     const mode = update.install ? update.install.mode : 'download';
-    const body = h('div', { class: 'body' });
+    const body = h('div', { class: 'banner-body' });
     body.appendChild(
       h(
         'div',
@@ -319,8 +319,10 @@
       )
     );
     if (update.detail) block.appendChild(h('div', { class: 'update-detail', text: update.detail }));
-    if (update.status === 'available' && update.install && update.install.detail) {
-      block.appendChild(h('div', { class: 'update-detail', text: update.install.detail }));
+    const install = update.install;
+    if (update.status === 'available' && install && install.mode !== 'updater' && install.reason) {
+      // 侧栏只给简短的中文原因；codesign 的原始输出放进 title，不直接显示。
+      block.appendChild(h('div', { class: 'update-gate', title: install.detail || '', text: install.reason }));
     }
     return block;
   }
@@ -1652,8 +1654,10 @@
     root.appendChild(el.topbar);
     root.appendChild(el.updateBanner);
     root.appendChild(body);
-    root.appendChild(el.toasts);
-    root.appendChild(el.modalRoot);
+
+    // 提示条和弹层都挂在 body 上：它们不参与 #app 的布局，不会把主区域挤成内容高度。
+    document.body.appendChild(el.toasts);
+    document.body.appendChild(el.modalRoot);
 
     ns.terminals.attach(el.termArea, api);
   }

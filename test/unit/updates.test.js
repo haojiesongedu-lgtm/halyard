@@ -72,7 +72,7 @@ function newService(overrides) {
       transport: okTransport([release()]),
       packaged: true,
       background: false,
-      probeSignature: async () => ({ signed: true, reason: 'ok', detail: '', teamId: 'ABCDE12345' }),
+      probeSignature: async () => ({ signed: true, reason: 'ok', detail: '', teamId: 'ABCDE12345', developerId: true }),
       createUpdater: async () => {
         created.updaters += 1;
         return updater;
@@ -187,10 +187,15 @@ test('检查中状态可见', async () => {
 /* ---------------- 安装路径门控 ---------------- */
 
 const UNSIGNED_PROBES = [
-  { name: '未签名', probe: { signed: false, reason: 'verify-failed', detail: 'code object is not signed at all' } },
-  { name: 'ad-hoc 签名', probe: { signed: false, adHoc: true, reason: 'ad-hoc', detail: '应用是 ad-hoc 签名' } },
-  { name: '没有团队标识', probe: { signed: false, reason: 'no-team', detail: '签名里没有团队标识' } },
-  { name: '探测失败', probe: { signed: false, reason: 'probe-failed', detail: 'codesign 不可用' } },
+  { name: '未签名', probe: { signed: false, reason: 'verify-failed', detail: 'code object is not signed at all' }, text: /没有通过签名校验/ },
+  { name: 'ad-hoc 签名', probe: { signed: false, adHoc: true, reason: 'ad-hoc', detail: '应用是 ad-hoc 签名' }, text: /ad-hoc/ },
+  { name: '没有团队标识', probe: { signed: false, reason: 'no-team', detail: '签名里没有团队标识' }, text: /团队标识/ },
+  {
+    name: '不是 Developer ID 签名',
+    probe: { signed: false, reason: 'no-developer-id', developerId: false, detail: '签名链里没有 Developer ID Application' },
+    text: /Developer ID/,
+  },
+  { name: '探测失败', probe: { signed: false, reason: 'probe-failed', detail: 'codesign 不可用' }, text: /无法确认应用签名/ },
 ];
 
 for (const item of UNSIGNED_PROBES) {
@@ -199,7 +204,8 @@ for (const item of UNSIGNED_PROBES) {
     const state = await service.check({ manual: true });
     assert.equal(state.status, 'available');
     assert.equal(state.install.mode, 'download');
-    assert.match(state.install.reason, /没有通过签名校验/);
+    assert.match(state.install.reason, item.text);
+    assert.equal(state.install.detail, item.probe.detail);
 
     await assert.rejects(() => service.download(), (err) => err.code === 'UPDATE_INSTALL_UNAVAILABLE');
     await assert.rejects(() => service.install({ confirmed: true }), (err) => err.code === 'UPDATE_INSTALL_UNAVAILABLE');
@@ -210,6 +216,19 @@ for (const item of UNSIGNED_PROBES) {
     assert.equal(created.beforeInstall, 0, '不应该走退出流程');
   });
 }
+
+test('探测说已签名但签名链里没有 Developer ID 时仍然退回下载入口', async () => {
+  const { service, updater, created } = newService({
+    probeSignature: async () => ({ signed: true, reason: 'ok', detail: '', teamId: 'ABCDE12345', developerId: false }),
+  });
+  await service.prepare();
+  const state = service.state();
+  assert.equal(state.install.mode, 'download');
+  assert.match(state.install.reason, /Developer ID/);
+  await assert.rejects(() => service.download(), (err) => err.code === 'UPDATE_INSTALL_UNAVAILABLE');
+  assert.equal(created.updaters, 0);
+  assert.equal(updater.calls.downloadUpdate, 0);
+});
 
 test('从源码运行时不探测签名，也不创建更新器', async () => {
   let probes = 0;
@@ -285,6 +304,56 @@ test('下载失败时状态如实记录，不会安装', async () => {
   assert.equal(service.state().download.state, 'failed');
   assert.match(service.state().download.message, /磁盘满了/);
   await assert.rejects(() => service.install({ confirmed: true }), (err) => err.code === 'UPDATE_NOT_DOWNLOADED');
+  assert.equal(updater.calls.quitAndInstall, 0);
+});
+
+test('下载失败的原始文本在显示前脱敏', async () => {
+  const { service, updater } = newService();
+  await service.prepare();
+  await service.check({ manual: true });
+  updater.downloadUpdate = async () => {
+    throw new Error('GET https://user:pass@api.github.com/repos/o/r?token=ghp_abcdefghijklmnop failed');
+  };
+  await assert.rejects(() => service.download(), (err) => {
+    assert.equal(err.code, 'UPDATE_DOWNLOAD_FAILED');
+    assert.equal(err.detail.includes('ghp_abcdefghijklmnop'), false);
+    assert.equal(err.detail.includes('user:pass'), false);
+    return true;
+  });
+  const state = service.state();
+  const text = JSON.stringify(state);
+  assert.equal(text.includes('ghp_abcdefghijklmnop'), false, '状态里不能带凭据');
+  assert.equal(text.includes('user:pass'), false, '状态里不能带 URL 的 userinfo');
+  assert.equal(text.includes('token='), false, '状态里不能带查询串');
+  assert.match(state.download.message, /下载更新失败/);
+});
+
+test('更新器 error 事件里的文本同样脱敏', async () => {
+  const { service, updater } = newService();
+  await service.prepare();
+  await service.check({ manual: true });
+  await service.download();
+  updater.emit('error', new Error('Cannot download https://api.github.com/x?access_token=gho_abcdefghijklmnop'));
+  const state = service.state();
+  assert.equal(state.download.state, 'failed');
+  assert.match(state.download.message, /下载更新失败/);
+  assert.equal(JSON.stringify(state).includes('gho_abcdefghijklmnop'), false);
+});
+
+test('下载时拿不到凭据：退回下载入口，不再重试更新器', async () => {
+  const { service, updater } = newService();
+  await service.prepare();
+  await service.check({ manual: true });
+  updater.downloadUpdate = async () => {
+    const err = new Error('拿不到 gh 凭据，无法下载更新。');
+    err.code = 'UPDATE_CREDENTIALS_UNAVAILABLE';
+    throw err;
+  };
+  await assert.rejects(() => service.download(), (err) => err.code === 'UPDATE_DOWNLOAD_FAILED');
+  const state = service.state();
+  assert.equal(state.install.mode, 'download');
+  assert.match(state.install.reason, /gh 凭据/);
+  await assert.rejects(() => service.install({ confirmed: true }), (err) => err.code === 'UPDATE_INSTALL_UNAVAILABLE');
   assert.equal(updater.calls.quitAndInstall, 0);
 });
 

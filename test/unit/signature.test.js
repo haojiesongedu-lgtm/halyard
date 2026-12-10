@@ -31,6 +31,17 @@ const APPLE_SYSTEM_DISPLAY = [
   'TeamIdentifier=not set',
 ].join('\n');
 
+const APPLE_DEVELOPMENT_DISPLAY = [
+  'Executable=/tmp/Halyard.app/Contents/MacOS/Halyard',
+  'Identifier=com.example.halyard',
+  'Format=app bundle with Mach-O thin (arm64)',
+  'CodeDirectory v=20400 size=392 flags=0x0(none) hashes=9+0 location=embedded',
+  'Authority=Apple Development: Someone (ABCDE12345)',
+  'Authority=Apple Worldwide Developer Relations Certification Authority',
+  'Authority=Apple Root CA',
+  'TeamIdentifier=ABCDE12345',
+].join('\n');
+
 function fakeRun(script) {
   const calls = [];
   const run = async (command, args, options) => {
@@ -114,7 +125,16 @@ test('没有团队标识的签名不算已签名', async () => {
   assert.equal(result.reason, 'no-team');
 });
 
-test('校验通过、非 ad-hoc 且带团队标识时才算已签名', async () => {
+test('Apple Development 签名不算已签名', async () => {
+  const { run } = fakeRun([{ code: 0 }, { code: 0, stderr: APPLE_DEVELOPMENT_DISPLAY }]);
+  const result = await probeSignature({ appPath: '/tmp/Halyard.app', run });
+  assert.equal(result.signed, false);
+  assert.equal(result.developerId, false);
+  assert.equal(result.teamId, 'ABCDE12345');
+  assert.equal(result.reason, 'no-developer-id');
+});
+
+test('校验通过、非 ad-hoc、带团队标识且是 Developer ID 时才算已签名', async () => {
   const { run, calls } = fakeRun([{ code: 0 }, { code: 0, stderr: DEVELOPER_ID_DISPLAY }]);
   const result = await probeSignature({ appPath: '/tmp/Halyard.app', run });
   assert.equal(result.signed, true);

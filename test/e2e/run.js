@@ -211,6 +211,26 @@ function bufferText(page, sessionId) {
   return page.evaluate((id) => window.Halyard.terminals.bufferText(id, 400), sessionId);
 }
 
+/** 主区域必须铺满窗口：提示条隐藏或可见、弹层打开、窗口缩放之后都一样。 */
+async function assertBodyFillsWindow(page, label) {
+  const info = await page.evaluate(() => {
+    const node = document.querySelector('.app > .body');
+    if (!node) return null;
+    const rect = node.getBoundingClientRect();
+    return { bottom: Math.round(rect.bottom), top: Math.round(rect.top), inner: window.innerHeight };
+  });
+  assert(info, `${label}：找不到主区域`);
+  assert(
+    Math.abs(info.bottom - info.inner) <= 1,
+    `${label}：主区域底边 ${info.bottom}px，窗口高度 ${info.inner}px`
+  );
+  return info;
+}
+
+async function bannerDisplay(page) {
+  return page.evaluate(() => getComputedStyle(document.querySelector('.update-banner')).display);
+}
+
 /** 终端里长路径会被折行，匹配前把换行去掉。 */
 function flatten(text) {
   return String(text || '').replace(/[\r\n]/g, '');
@@ -287,6 +307,8 @@ async function phaseMainFlow() {
     await waitForText(page, '还没有打开任何仓库');
     await waitForText(page, '第一步：选择一个已有的 Git 仓库目录');
     await page.waitForFunction(() => !document.body.innerText.includes('正在检测代理'), null, { timeout: 15000 });
+    assert((await bannerDisplay(page)) === 'none', '启动时提示条应该是隐藏的');
+    await assertBodyFillsWindow(page, '启动后提示条隐藏');
     const file = await shot(page, '01-first-run-empty.png');
     return `截图 ${path.basename(file)}`;
   })();
@@ -367,6 +389,7 @@ async function phaseMainFlow() {
     const session = sessionsOf(state, mainWorktree.path)[0];
     assert(session, '主工作区没有终端会话');
     await runInTerminal(page, session.id, 'pwd', mainWorktree.path);
+    await assertBodyFillsWindow(page, '打开仓库并开终端后');
     return `会话 ${session.id.slice(0, 12)}… 的 pwd = ${mainWorktree.path}`;
   })();
 
@@ -420,6 +443,7 @@ async function phaseMainFlow() {
       win.setSize(1280, 820);
     });
     await page.waitForTimeout(400);
+    await assertBodyFillsWindow(page, '窗口缩放恢复成 1280×820 后');
     return `${before.cols}×${before.rows} → ${after.cols}×${after.rows}，stty size 已一致`;
   })();
 
@@ -465,6 +489,7 @@ async function phaseMainFlow() {
     });
     const preview = await page.textContent('.modal .prompt-preview');
     assert(preview.includes('任务：修复登录跳转'), '任务文本预览不对');
+    await assertBodyFillsWindow(page, '交接确认弹层打开时');
     const copyButtons = await page.locator('.modal .field-head button', { hasText: '复制任务文本' }).count();
     assert(copyButtons === 1, '任务文本旁边应该有一键复制按钮');
     const file = await shot(page, '03-task-handoff-confirm.png');
@@ -744,6 +769,7 @@ async function phaseUpdates() {
     assert(banner.includes('有新版本 0.2.0'), `提示条里没有版本号：${banner}`);
     assert(banner.includes('发布于 2026-12-11'), `提示条里没有发布日期：${banner}`);
     assert(banner.includes('修复登录跳转'), `提示条里没有更新说明：${banner}`);
+    await assertBodyFillsWindow(page, '提示条可见时');
 
     const state = await getState(page);
     assert(state.update.status === 'available', `状态是 ${state.update.status}`);
@@ -767,6 +793,7 @@ async function phaseUpdates() {
       const node = document.querySelector('.update-banner');
       return node && getComputedStyle(node).display === 'none';
     });
+    await assertBodyFillsWindow(page, '点「稍后」后提示条收起');
     const status = await page.textContent('.update-status');
     assert(status.includes('发现新版本 0.2.0'), `侧栏状态不对：${status}`);
     return status.trim();

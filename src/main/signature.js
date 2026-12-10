@@ -1,7 +1,8 @@
 'use strict';
 
-// 签名探测：只有「codesign 校验通过、不是 ad-hoc、且带团队标识」的 macOS 应用，
-// 才允许走 Electron 受信任的更新机制。探测结果可以整体注入，方便测试。
+// 签名探测：只有「codesign 校验通过、不是 ad-hoc、带团队标识、且签名链里有
+// Developer ID Application」的 macOS 应用，才允许走 Electron 受信任的更新机制。
+// 探测结果可以整体注入，方便测试。
 
 const { execFile } = require('node:child_process');
 
@@ -104,6 +105,12 @@ async function probeSignature(options) {
   }
   if (!info.teamId) {
     return Object.assign(result, { reason: 'no-team', detail: '签名里没有团队标识，不能自动安装更新。' });
+  }
+  if (!info.developerId) {
+    return Object.assign(result, {
+      reason: 'no-developer-id',
+      detail: '签名链里没有 Developer ID Application，不能自动安装更新。',
+    });
   }
   return Object.assign(result, { signed: true, reason: 'ok', detail: '' });
 }

@@ -4,16 +4,29 @@
 // 传输层、签名探测和更新器都通过注入进来，所以整套流程可以在不联网、不签名的情况下测试。
 //
 // 门控规则（安全要求）：
-//   只有当前运行的是通过 codesign 校验、且不是 ad-hoc 的 macOS 应用时，才允许创建并使用
-//   Electron 受信任的更新器去下载和安装。其它任何情况都只提供 GitHub 下载入口，
-//   绝不下载、绝不替换应用、绝不调用安装或重启。
+//   只有当前运行的是通过 codesign 校验、不是 ad-hoc、带团队标识、并且用 Developer ID 签名的
+//   macOS 应用时，才允许创建并使用 Electron 受信任的更新器去下载和安装。
+//   其它任何情况都只提供 GitHub 下载入口，绝不下载、绝不替换应用、绝不调用安装或重启。
 
 const { EventEmitter } = require('node:events');
 const { isNewerVersion } = require('./version');
 const { pickLatestRelease } = require('./update-transport');
+const { redactSecrets } = require('./redact');
 
 const DEFAULT_STARTUP_DELAY_MS = 10000;
 const DEFAULT_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+// 门控原因：给界面用的简短中文说明；探测的原始输出放在 detail 里。
+const GATE_REASON = {
+  'not-packaged': '当前是从源码运行，不会自动下载或安装更新。',
+  'not-darwin': '只有 macOS 应用才会自动安装更新。',
+  'no-app-path': '拿不到应用包路径，无法确认签名。',
+  'verify-failed': '应用没有通过签名校验。',
+  'ad-hoc': '应用是 ad-hoc 签名。',
+  'no-team': '签名里没有团队标识。',
+  'no-developer-id': '应用不是用 Developer ID 签名的。',
+  'probe-failed': '无法确认应用签名。',
+};
 
 function fail(code, message, detail) {
   const err = new Error(message);
@@ -86,7 +99,7 @@ class UpdateService extends EventEmitter {
       message: this._message,
       detail: this._detail,
       latest: this._latest ? Object.assign({}, this._latest) : null,
-      install: this._gate || { mode: 'pending', reason: '正在确认应用签名…' },
+      install: this._gate || { mode: 'pending', reason: '正在确认应用签名…', detail: '' },
       download: Object.assign({}, this._download),
     };
   }
@@ -124,17 +137,18 @@ class UpdateService extends EventEmitter {
 
   /** 门控只算一次并缓存：未签名、签名校验不通过、源码运行、更新器不可用，一律退回下载入口。 */
   installGate() {
-    if (this._gatePromise) return this._gatePromise;
-    this._gatePromise = this._computeGate().then((gate) => {
-      this._gate = gate;
-      return gate;
-    });
-    return this._gatePromise;
+    if (!this._gatePromise) {
+      this._gatePromise = this._computeGate().then((gate) => {
+        this._gate = gate;
+      });
+    }
+    // 探测只做一次，但结果以当前值为准：下载时凭据失效会把门控降级成下载入口。
+    return this._gatePromise.then(() => this._gate);
   }
 
   async _computeGate() {
     if (!this.packaged) {
-      return { mode: 'download', reason: '当前是从源码运行，不会自动下载或安装更新。' };
+      return { mode: 'download', reason: GATE_REASON['not-packaged'], detail: '' };
     }
     let probe;
     try {
@@ -142,14 +156,20 @@ class UpdateService extends EventEmitter {
     } catch (err) {
       probe = { signed: false, reason: 'probe-failed', detail: err && err.message ? err.message : String(err) };
     }
-    if (!probe || probe.signed !== true) {
-      const why = probe && probe.detail ? probe.detail : '没有通过签名校验。';
-      return { mode: 'download', reason: '应用没有通过签名校验。', detail: why };
+    // 双重保险：探测说「已签名」还不够，必须同时确认签名链里有 Developer ID Application。
+    if (!probe || probe.signed !== true || probe.developerId !== true) {
+      let key = probe && GATE_REASON[probe.reason] ? probe.reason : 'verify-failed';
+      if (probe && probe.signed === true && probe.developerId !== true) key = 'no-developer-id';
+      return {
+        mode: 'download',
+        reason: GATE_REASON[key],
+        detail: (probe && probe.detail) || '',
+      };
     }
     if (typeof this.createUpdater !== 'function') {
-      return { mode: 'download', reason: '更新器不可用。' };
+      return { mode: 'download', reason: '更新器不可用。', detail: '' };
     }
-    return { mode: 'updater', reason: '' };
+    return { mode: 'updater', reason: '', detail: '' };
   }
 
   /** 手动或后台检查一次。 */
@@ -218,7 +238,7 @@ class UpdateService extends EventEmitter {
     }
     if (!updater) {
       this._updaterFailed = true;
-      this._gate = { mode: 'download', reason: '拿不到 gh 凭据或更新器不可用，已改为手动下载。' };
+      this._gate = { mode: 'download', reason: '拿不到 gh 凭据或更新器不可用，已改为手动下载。', detail: '' };
       this._changed();
       return null;
     }
@@ -236,7 +256,7 @@ class UpdateService extends EventEmitter {
         this._download = {
           state: 'failed',
           percent: 0,
-          message: `下载更新失败：${err && err.message ? err.message : '未知错误'}`,
+          message: `下载更新失败：${redactSecrets(err && err.message ? err.message : '未知错误')}`,
         };
         this._changed();
       });
@@ -264,13 +284,20 @@ class UpdateService extends EventEmitter {
     try {
       await updater.downloadUpdate();
     } catch (err) {
+      if (err && err.code === 'UPDATE_CREDENTIALS_UNAVAILABLE') {
+        // 凭据没了：退回 GitHub 下载入口，不再重试更新器。
+        this._updater = null;
+        this._updaterFailed = true;
+        this._gate = { mode: 'download', reason: '拿不到 gh 凭据，已改为手动下载。', detail: '' };
+      }
+      const message = redactSecrets(err && err.message ? err.message : '未知错误');
       this._download = {
         state: 'failed',
         percent: 0,
-        message: `下载更新失败：${err && err.message ? err.message : '未知错误'}`,
+        message: `下载更新失败：${message}`,
       };
       this._changed();
-      throw fail('UPDATE_DOWNLOAD_FAILED', '下载更新失败。', err && err.message ? err.message : '');
+      throw fail('UPDATE_DOWNLOAD_FAILED', '下载更新失败。', message);
     }
     return { ok: true, download: Object.assign({}, this._download) };
   }

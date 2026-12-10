@@ -77,9 +77,11 @@ textarea {
 
 /* ---------- 骨架 ---------- */
 
+/* 纵向弹性布局：主区域自己吃掉剩余高度，不依赖提示条是否生成盒子。
+   提示条、toasts 和弹层都不会把主区域挤成内容高度。 */
 .app {
-  display: grid;
-  grid-template-rows: 40px auto minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   height: 100vh;
 }
 
@@ -88,6 +90,8 @@ textarea {
   align-items: center;
   gap: var(--s3);
   padding: 0 var(--s4) 0 78px;
+  height: 40px;
+  flex: none;
   background: var(--panel);
   -webkit-app-region: drag;
   user-select: none;
@@ -135,6 +139,7 @@ textarea {
 .body {
   display: grid;
   grid-template-columns: 264px minmax(0, 1fr) 336px;
+  flex: 1 1 auto;
   min-height: 0;
 }
 
@@ -529,11 +534,19 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+.update-gate {
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
 .update-banner {
   display: none;
   align-items: flex-start;
   gap: var(--s3);
   padding: var(--s3) var(--s4);
+  flex: none;
   background: var(--accent-soft);
   border-bottom: 1px solid var(--line);
 }
@@ -543,7 +556,7 @@ textarea {
   margin-top: 2px;
 }
 
-.update-banner .body {
+.update-banner .banner-body {
   flex: 1;
   min-width: 0;
   display: flex;

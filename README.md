@@ -91,24 +91,24 @@ node scripts/release-assets.js
 
 ## 安装门控
 
-只有当前运行的是**通过 codesign 校验、且不是 ad-hoc** 的 macOS 应用时，才允许走 Electron 受信任的更新机制下载并安装。探测用的是真实的 `codesign --verify --deep --strict` 加 `codesign -dv --verbose=4`（探测结果可以注入，只用于测试）。
+只有当前运行的是**通过 codesign 校验、不是 ad-hoc、带团队标识、并且签名链里有 `Authority=Developer ID Application: …`** 的 macOS 应用时，才允许走 Electron 受信任的更新机制下载并安装。探测用的是真实的 `codesign --verify --deep --strict` 加 `codesign -dv --verbose=4`（探测结果可以注入，只用于测试）。任何一条不满足都退回 GitHub 下载入口。
 
 | 探测结果 | 行为 |
 |---|---|
-| 已签名（Developer ID，有 Team ID） | 提示条给「下载更新」；下载只在你点击时开始；安装和重启需要你再次确认 |
-| 未签名、ad-hoc、校验失败、探测本身失败、从源码运行 | 绝不下载、绝不替换应用、绝不调用安装或重启；只给「在 GitHub 下载」和「打开发布页」 |
+| 通过 codesign 校验、非 ad-hoc、有 `TeamIdentifier`、签名链里有 Developer ID Application | 提示条给「下载更新」；下载只在你点击时开始；安装和重启需要你再次确认 |
+| 未签名、ad-hoc、校验失败、没有团队标识、不是 Developer ID 签名（例如 Apple Development 证书）、探测本身失败、从源码运行 | 绝不下载、绝不替换应用、绝不调用安装或重启；只给「在 GitHub 下载」和「打开发布页」 |
 | 已签名但拿不到 gh 凭据 | 退回「在 GitHub 下载」 |
 
 - 打开外部链接前会校验：必须是 `https`，且主机是 `github.com`，否则拒绝打开。
 - 安装确认弹层会列出将被结束的运行中终端会话；取消就什么都不做。
-- 签名路径的凭据只在内存里用一次：不写磁盘、不写日志、不传给渲染进程。
+- 签名路径的凭据只在内存里用一次：每次下载开始时才从 gh 登录读取，下载结束（成功或失败）立刻从更新器状态里清掉；不写磁盘、不写日志、不传给渲染进程（来自更新器的错误文本显示前先脱敏）。
 - **任何情况下都不会静默替换未签名的应用。**
 
 ### 有签名之后还要重新验证什么
 
 这台机器没有 Developer ID，签名路径只做过注入测试，下面这些必须在真实签名产物上再跑一遍：
 
-1. 门控给出的是「下载更新」而不是「在 GitHub 下载」（`codesign --verify --deep --strict` 通过、`Signature=Developer ID`、有 `TeamIdentifier`）。
+1. 门控给出的是「下载更新」而不是「在 GitHub 下载」：`codesign --verify --deep --strict` 通过、`Signature` 不是 adhoc、有 `TeamIdentifier`、并且 `codesign -dv --verbose=4` 的签名链里有 `Authority=Developer ID Application: …`。签名后要重新签**整个 `.app`**（只签可执行文件不够），并确认 `codesign --verify --deep --strict` 通过；公证之后再用 `spctl --assess --type execute -vv` 复核。`codesign --verify --deep --strict` 不通过的产物，门控一律不放行。
 2. electron-updater 能从私有仓库读到 `latest-mac.yml` 并下载 zip（资产齐全、gh 登录可用）。
 3. 下载进度显示正确；安装确认弹层在有运行中终端时会列出这些会话；确认后能完成安装并重启。
 4. 重启后原有的恢复逻辑仍然正常（项目、工作区、任务、交接记录、已退出的终端）。
