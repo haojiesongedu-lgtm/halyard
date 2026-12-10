@@ -85,6 +85,49 @@ test('读取时丢弃结构不对的条目', () => {
   assert.equal(store.data.sessions.length, 1);
 });
 
+test('交接状态只保留应用能观测到的三种，旧的 submitted 归为已启动', () => {
+  const { file } = newStore();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      handoffs: [
+        { id: 'h1', status: 'submitted' },
+        { id: 'h2', status: 'whatever' },
+        { id: 'h3', status: 'failed', error: '启动失败' },
+      ],
+    })
+  );
+  const loaded = new Store(file).load();
+  assert.deepEqual(
+    loaded.data.handoffs.map((item) => item.status),
+    ['started', 'started', 'failed']
+  );
+  assert.equal(loaded.addHandoff({ status: 'submitted' }).status, 'started');
+  assert.equal(loaded.addHandoff({ status: 'exited' }).status, 'exited');
+});
+
+test('重启后把会话已经不存在的「已启动」交接改成已退出', () => {
+  const { store } = newStore();
+  store.load();
+  const session = store.addSession({ worktreePath: '/tmp/wt', kind: 'agent' });
+  const running = store.addHandoff({ sessionId: session.id, status: 'started' });
+  const orphan = store.addHandoff({ sessionId: 'session_不存在', status: 'started' });
+  const noSession = store.addHandoff({ status: 'started' });
+
+  assert.equal(store.reconcileHandoffs(), 2);
+  const byId = (id) => store.data.handoffs.find((item) => item.id === id);
+  assert.equal(byId(running.id).status, 'started');
+  assert.equal(byId(orphan.id).status, 'exited');
+  assert.equal(byId(noSession.id).status, 'exited');
+  assert.ok(byId(orphan.id).endedAt > 0);
+
+  store.updateSession(session.id, { state: 'exited', exitedAt: 42 });
+  assert.equal(store.reconcileHandoffs(), 1);
+  assert.equal(byId(running.id).status, 'exited');
+  assert.equal(byId(running.id).endedAt, 42);
+});
+
 test('任务增删改', () => {
   const { store } = newStore();
   store.load();

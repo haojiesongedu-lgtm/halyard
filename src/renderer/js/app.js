@@ -76,6 +76,45 @@
     toast(`${err.message || '操作失败'}${detail}`, 'bad');
   }
 
+  async function copyText(text) {
+    const value = String(text || '');
+    if (!value) return false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(value);
+        return true;
+      }
+    } catch (err) {
+      /* 继续走下面的兜底方式 */
+    }
+    const holder = document.createElement('textarea');
+    holder.value = value;
+    holder.setAttribute('readonly', 'readonly');
+    holder.style.position = 'fixed';
+    holder.style.opacity = '0';
+    document.body.appendChild(holder);
+    holder.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch (err) {
+      ok = false;
+    }
+    holder.remove();
+    return ok;
+  }
+
+  async function copyPrompt(text) {
+    const ok = await copyText(text);
+    toast(ok ? '任务文本已复制，粘贴到代理终端后回车提交。' : '复制失败，请手动选中任务文本复制。', ok ? 'info' : 'bad');
+  }
+
+  /** 某个代理会话对应的任务文本，来自交接记录。 */
+  function promptForSession(sessionId) {
+    const record = ((ui.data && ui.data.handoffs) || []).find((item) => item.sessionId === sessionId);
+    return record ? record.prompt : '';
+  }
+
   async function call(method, payload) {
     try {
       const res = await api.invoke(method, payload);
@@ -811,11 +850,9 @@
   function handoffStateLabel(record) {
     switch (record.status) {
       case 'started':
-        return { text: '代理已启动，等待写入任务', tone: '' };
-      case 'submitted':
-        return { text: '任务文本已提交', tone: 'ok' };
+        return { text: '代理已启动，任务文本由你手动提交', tone: '' };
       case 'exited':
-        return { text: '会话已结束', tone: '' };
+        return { text: '代理已退出', tone: '' };
       case 'failed':
         return { text: `失败：${record.error || '未知原因'}`, tone: 'bad' };
       default:
@@ -1026,12 +1063,26 @@
     modal.appendChild(h('div', { class: 'field' }, h('label', { text: '使用哪个代理' }), radios));
 
     modal.appendChild(
-      h('div', { class: 'field' }, h('label', { text: '将要提交的任务文本' }), h('div', { class: 'prompt-preview', text: preview.prompt }))
+      h(
+        'div',
+        { class: 'field' },
+        h(
+          'div',
+          { class: 'field-head' },
+          h('label', { text: '任务文本' }),
+          h(
+            'button',
+            { class: 'btn btn-outline btn-small', onclick: () => copyPrompt(preview.prompt) },
+            '复制任务文本'
+          )
+        ),
+        h('div', { class: 'prompt-preview', text: preview.prompt })
+      )
     );
     modal.appendChild(
       h('p', {
         class: 'desc',
-        text: '确认后，应用会在这个工作区的终端里启动所选代理，并在大约 1 秒后把上面的文本写进终端。应用不会自动启动代理。',
+        text: '确认后，应用只会在这个工作区的终端里启动所选代理，不会往终端里写任何内容。等代理就绪后，请自己粘贴上面的任务文本并回车提交。',
       })
     );
     modal.appendChild(
@@ -1042,7 +1093,7 @@
         h(
           'button',
           { class: 'btn btn-primary', disabled: state.submitting || !state.agentId, onclick: submitHandoff },
-          state.submitting ? '正在启动…' : '确认启动并提交'
+          state.submitting ? '正在启动…' : '确认启动代理'
         )
       )
     );
@@ -1298,7 +1349,7 @@
     }
     ui.modal = null;
     ui.activeSession.set(res.worktreePath, res.session.id);
-    toast(`已在终端里启动 ${res.handoff.agentLabel}，任务文本已提交。`, 'info');
+    toast(`已在终端里启动 ${res.handoff.agentLabel}。任务文本由你自己粘贴并回车提交。`, 'info');
     render();
   }
 
@@ -1368,6 +1419,8 @@
   ns.app = {
     onSessionClose: closeSession,
     onSessionRestart: restartSession,
+    promptForSession,
+    copyPrompt,
   };
 
   start();

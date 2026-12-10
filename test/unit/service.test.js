@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { Store } = require('../../src/main/store');
 const { TerminalManager } = require('../../src/main/pty');
@@ -140,12 +141,50 @@ test('从任务打开对应工作区的终端', async () => {
   service.shutdown();
 });
 
-test('交接必须先确认；确认后启动代理并提交任务文本', async () => {
-  const { service, output } = newService();
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 假代理：打印就绪标记，把标准输入原样追加到 logPath；exitEarly 时打印完就退出。 */
+function agentScript(logPath, options) {
+  const opts = options || {};
+  const lines = [
+    '#!/bin/sh',
+    'if [ "$1" = "--version" ]; then echo "fake-agent 1.0"; exit 0; fi',
+    'echo FAKE-AGENT-READY',
+    'stty -echo 2>/dev/null',
+  ];
+  if (opts.exitEarly) lines.push('exit 0');
+  else lines.push(`cat >> '${logPath}'`);
+  return `${lines.join('\n')}\n`;
+}
+
+function readIfExists(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    return '';
+  }
+}
+
+/** 记录应用往任何终端写入的次数。 */
+function countWrites(terminals) {
+  const counter = { count: 0 };
+  const original = terminals.write.bind(terminals);
+  terminals.write = (id, data) => {
+    counter.count += 1;
+    return original(id, data);
+  };
+  return counter;
+}
+
+test('确认启动后只启动代理：等 3 秒也不会写入任务文本或回车', async () => {
+  const { service, terminals, output } = newService();
   const { main } = await openRepo(service);
 
   const bin = tempDir('halyard-bin-');
-  const agentPath = makeExecutable(bin, 'claude', '#!/bin/sh\necho FAKE-AGENT-READY\ncat\n');
+  const log = path.join(bin, 'stdin.log');
+  const agentPath = makeExecutable(bin, 'claude', agentScript(log));
   service.agents = [
     { id: 'claude', label: 'Claude Code', command: agentPath, path: agentPath, version: 'fake', usable: true },
   ];
@@ -170,16 +209,86 @@ test('交接必须先确认；确认后启动代理并提交任务文本', async
     buildPrompt(service.store.findTask(task.id), { path: preview.worktree.path, branch: preview.worktree.branch })
   );
 
+  const writes = countWrites(terminals);
   const res = service.startHandoff({ taskId: task.id, agentId: 'claude', confirmed: true });
   assert.equal(res.ok, true);
   const id = res.session.id;
   await waitFor(() => (output.get(id) || '').includes('FAKE-AGENT-READY'), 8000, '代理启动');
-  await waitFor(() => (output.get(id) || '').includes('任务：修复登录跳转'), 8000, '任务文本写入');
+  await delay(3000);
+
+  assert.equal(writes.count, 0, '应用不应该往终端写任何内容');
+  assert.equal(readIfExists(log), '', '代理的标准输入应该一直是空的');
+  assert.equal((output.get(id) || '').includes('修复登录跳转'), false, '终端里不应该出现任务文本');
 
   const record = service.store.data.handoffs[0];
-  assert.equal(record.status, 'submitted');
+  assert.equal(record.status, 'started');
   assert.equal(record.agentId, 'claude');
+  assert.equal(record.sessionId, id);
+  assert.equal(record.prompt, preview.prompt);
+  assert.equal(service.store.findSession(id).state, 'running');
   assert.equal(service.store.findTask(task.id).status, 'doing');
+  service.shutdown();
+});
+
+test('用户自己把任务文本粘贴进终端后，代理能收到', async () => {
+  const { service, output } = newService();
+  const { main } = await openRepo(service);
+
+  const bin = tempDir('halyard-bin-');
+  const log = path.join(bin, 'stdin.log');
+  const agentPath = makeExecutable(bin, 'claude', agentScript(log));
+  service.agents = [
+    { id: 'claude', label: 'Claude Code', command: agentPath, path: agentPath, version: 'fake', usable: true },
+  ];
+
+  const task = service.createTask({
+    title: '修复登录跳转',
+    description: '点击登录后跳到空白页',
+    worktreePath: main,
+  }).task;
+
+  const res = service.startHandoff({ taskId: task.id, agentId: 'claude', confirmed: true });
+  const id = res.session.id;
+  await waitFor(() => (output.get(id) || '').includes('FAKE-AGENT-READY'), 8000, '代理启动');
+
+  const prompt = service.store.data.handoffs[0].prompt;
+  service.writeTerminal(id, `${prompt}\r`);
+
+  await waitFor(() => readIfExists(log).includes('任务：修复登录跳转'), 8000, '代理收到任务文本');
+  const received = readIfExists(log);
+  assert.match(received, /任务：修复登录跳转/);
+  assert.match(received, /点击登录后跳到空白页/);
+  assert.equal(service.store.data.handoffs[0].status, 'started');
+  service.shutdown();
+});
+
+test('代理启动后提前退出：如实记为已退出，且没有任何写入', async () => {
+  const { service, terminals } = newService();
+  const { main } = await openRepo(service);
+
+  const bin = tempDir('halyard-bin-');
+  const log = path.join(bin, 'stdin.log');
+  const agentPath = makeExecutable(bin, 'claude', agentScript(log, { exitEarly: true }));
+  service.agents = [
+    { id: 'claude', label: 'Claude Code', command: agentPath, path: agentPath, version: 'fake', usable: true },
+  ];
+
+  const task = service.createTask({ title: '修复登录跳转', worktreePath: main }).task;
+  const writes = countWrites(terminals);
+  const res = service.startHandoff({ taskId: task.id, agentId: 'claude', confirmed: true });
+  assert.equal(res.ok, true);
+  const id = res.session.id;
+
+  await waitFor(() => service.store.findSession(id).state === 'exited', 8000, '代理退出');
+  await waitFor(() => service.store.data.handoffs[0].status === 'exited', 8000, '交接记录变成已退出');
+
+  const record = service.store.data.handoffs[0];
+  assert.equal(record.status, 'exited');
+  assert.ok(record.endedAt > 0);
+  assert.equal(record.error, '');
+  assert.equal(writes.count, 0, '应用不应该往终端写任何内容');
+  assert.equal(readIfExists(log), '');
+  assert.equal(terminals.isAlive(id), false);
   service.shutdown();
 });
 

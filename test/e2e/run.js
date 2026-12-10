@@ -72,18 +72,20 @@ function makeRepo() {
   return { container, repo };
 }
 
-function makeFakeAgentBin() {
+function makeFakeAgentBin(options) {
+  const opts = options || {};
   const bin = tempDir('halyard-e2e-bin-');
   const file = path.join(bin, 'claude');
-  const script = [
+  const lines = [
     '#!/bin/sh',
     'if [ "$1" = "--version" ]; then echo "fake-agent 1.0"; exit 0; fi',
     'echo "FAKE-AGENT-READY"',
     'stty -echo 2>/dev/null',
-    'cat',
-    '',
-  ].join('\n');
-  fs.writeFileSync(file, script, { mode: 0o755 });
+  ];
+  if (opts.exitEarly) lines.push('exit 0');
+  else lines.push('cat');
+  lines.push('');
+  fs.writeFileSync(file, lines.join('\n'), { mode: 0o755 });
   fs.chmodSync(file, 0o755);
   return bin;
 }
@@ -343,6 +345,12 @@ async function phaseMainFlow() {
       return { cols: view.term.cols, rows: view.term.rows };
     }, session.id);
     await runInTerminal(page, session.id, 'stty size', `${after.rows} ${after.cols}`);
+    // 缩放验证完就恢复默认窗口尺寸，后面的截图按用户实际看到的默认布局拍。
+    await ctx.app.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      win.setSize(1280, 820);
+    });
+    await page.waitForTimeout(400);
     return `${before.cols}×${before.rows} → ${after.cols}×${after.rows}，stty size 已一致`;
   })();
 
@@ -380,7 +388,7 @@ async function phaseMainFlow() {
     return `终端落在 ${secondWorktree.path}`;
   })();
 
-  await step('交接前必须确认；确认后启动代理并提交任务文本', async () => {
+  await step('交接前必须确认；确认后只启动代理，不写入任务文本', async () => {
     await page.click('.task-detail .detail-actions .btn-primary');
     await page.waitForSelector('.modal .prompt-preview', { timeout: 10000 }).catch(async () => {
       const shown = await page.textContent('.modal').catch(() => '（没有弹层）');
@@ -388,6 +396,8 @@ async function phaseMainFlow() {
     });
     const preview = await page.textContent('.modal .prompt-preview');
     assert(preview.includes('任务：修复登录跳转'), '任务文本预览不对');
+    const copyButtons = await page.locator('.modal .field-head button', { hasText: '复制任务文本' }).count();
+    assert(copyButtons === 1, '任务文本旁边应该有一键复制按钮');
     const file = await shot(page, '03-task-handoff-confirm.png');
 
     const before = await getState(page);
@@ -397,14 +407,34 @@ async function phaseMainFlow() {
     await page.waitForFunction(() => !document.querySelector('.modal'), null, { timeout: 8000 });
     const session = await waitForAgentSession(page);
     await waitForBuffer(page, session.id, 'FAKE-AGENT-READY');
-    await waitForBuffer(page, session.id, '任务：修复登录跳转');
+    await page.waitForTimeout(3000);
+
+    const text = flatten(await bufferText(page, session.id));
+    assert(!text.includes('修复登录跳转'), `终端里出现了任务文本：${text.slice(-200)}`);
+    assert(!text.includes('任务：'), `终端里出现了任务文本：${text.slice(-200)}`);
 
     const after = await getState(page);
     assert(after.handoffs.length === 1, '交接记录没有保存');
-    assert(after.handoffs[0].status === 'submitted', `交接状态是 ${after.handoffs[0].status}`);
+    assert(after.handoffs[0].status === 'started', `交接状态是 ${after.handoffs[0].status}`);
     const task = after.tasks.find((item) => item.id === taskId);
     assert(task.status === 'doing', '任务状态应变为进行中');
-    return `截图 ${path.basename(file)}；交接状态 ${after.handoffs[0].status}`;
+    return `截图 ${path.basename(file)}；交接状态 ${after.handoffs[0].status}，等待 3 秒后终端里没有任务文本`;
+  })();
+
+  await step('用户自己把任务文本粘贴进终端后，代理能收到', async () => {
+    const state = await getState(page);
+    const handoff = state.handoffs[0];
+    const session = state.sessions.find((item) => item.id === handoff.sessionId);
+    assert(session, '找不到代理会话');
+    await page.click(`.tab[data-session="${session.id}"]`);
+    await page.waitForSelector('.term-pane[data-active="true"] .xterm-helper-textarea');
+    await page.focus('.term-pane[data-active="true"] .xterm-helper-textarea');
+    await page.keyboard.insertText(handoff.prompt);
+    await page.keyboard.press('Enter');
+    await waitForBuffer(page, session.id, '任务：修复登录跳转');
+    const after = await getState(page);
+    assert(after.handoffs[0].status === 'started', `交接状态是 ${after.handoffs[0].status}`);
+    return '代理收到了用户粘贴的任务文本';
   })();
 
   await step('工作区与终端界面截图', async () => {
@@ -449,6 +479,7 @@ async function phaseMainFlow() {
     assert(state.worktrees.length === 2, `恢复后工作区数量是 ${state.worktrees.length}`);
     assert(state.tasks.length === 1, '任务没有恢复');
     assert(state.handoffs.length === 1, '交接记录没有恢复');
+    assert(state.handoffs[0].status === 'exited', `重启后交接状态应为已退出，实际是 ${state.handoffs[0].status}`);
     assert(state.sessions.length > 0, '会话记录没有恢复');
     assert(state.sessions.every((item) => item.state === 'exited'), '重启后不应有运行中的会话');
     await waitForText(page, '会话已退出');
@@ -510,12 +541,74 @@ async function phaseNoAgent() {
   await app.close();
 }
 
+async function phaseAgentExitsEarly() {
+  log('\n阶段三：代理启动后提前退出（应用如实记录已退出，不写入任何内容）');
+  const { repo } = makeRepo();
+  const fakeBin = makeFakeAgentBin({ exitEarly: true });
+  const dataDir = tempDir('halyard-e2e-early-');
+  const { app, page } = await launch({
+    userDataDir: dataDir,
+    pathEnv: `${fakeBin}:/usr/bin:/bin`,
+    noPathFallback: true,
+  });
+
+  await step('确认启动后代理提前退出：记录为已退出，终端里没有任务文本', async () => {
+    await page.fill('[data-focus-key="projectPath"]', repo);
+    await page.click('form.path-form button[type="submit"]');
+    await page.waitForSelector('.worktree-row');
+    await page.waitForFunction(() => !document.body.innerText.includes('正在检测代理'), null, { timeout: 15000 });
+    const opened = await getState(page);
+    const usable = opened.agents.filter((agent) => agent.usable);
+    assert(
+      usable.length === 1 && usable[0].id === 'claude',
+      `这个阶段只应该有假代理，实际是 ${usable.map((agent) => agent.id).join('、') || '（无）'}`
+    );
+
+    await page.click('.tasks .panel-head .btn');
+    await page.fill('[data-focus-key="taskTitle"]', '代理会提前退出');
+    await page.selectOption('[data-focus-key="taskWorktree"]', opened.worktrees[0].path);
+    await page.click('.task-form .btn-primary');
+    await page.waitForSelector('.task-row');
+    await page.click('.task-row');
+    await page.click('.task-detail .detail-actions .btn-primary');
+    await page.waitForSelector('.modal .prompt-preview', { timeout: 10000 });
+    await page.click('.modal .btn-primary');
+    await page.waitForFunction(() => !document.querySelector('.modal'), null, { timeout: 8000 });
+
+    const session = await waitForAgentSession(page);
+    let after = null;
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      after = await getState(page);
+      const current = after.sessions.find((item) => item.id === session.id);
+      if (current && current.state === 'exited') break;
+      await page.waitForTimeout(150);
+    }
+    const exited = after.sessions.find((item) => item.id === session.id);
+    assert(exited && exited.state === 'exited', '代理会话没有变成已退出');
+    assert(after.handoffs.length === 1, '交接记录没有保存');
+    assert(after.handoffs[0].status === 'exited', `交接状态是 ${after.handoffs[0].status}`);
+
+    await waitForBuffer(page, session.id, 'FAKE-AGENT-READY');
+    await page.waitForTimeout(1500);
+    const later = flatten(await bufferText(page, session.id));
+    assert(!later.includes('任务：'), `终端里出现了任务文本：${later.slice(-200)}`);
+
+    await waitForText(page, '代理已退出');
+    const file = await shot(page, '08-agent-exited-early.png');
+    return `截图 ${path.basename(file)}；交接状态 ${after.handoffs[0].status}`;
+  })();
+
+  await app.close();
+}
+
 async function main() {
   fs.mkdirSync(SHOTS, { recursive: true });
   const started = Date.now();
 
   const mainFlow = await phaseMainFlow();
   await phaseNoAgent();
+  await phaseAgentExitsEarly();
 
   const failed = results.filter((item) => !item.ok);
   log(`\n共 ${results.length} 步，通过 ${results.length - failed.length}，失败 ${failed.length}，耗时 ${((Date.now() - started) / 1000).toFixed(1)}s`);

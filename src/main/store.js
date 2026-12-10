@@ -23,6 +23,13 @@ function defaults() {
 
 const TASK_STATUSES = ['todo', 'doing', 'done', 'blocked'];
 
+// 交接记录只写应用能观测到的状态：代理启动、代理退出、启动失败。
+const HANDOFF_STATUSES = ['started', 'exited', 'failed'];
+
+function handoffStatus(value) {
+  return HANDOFF_STATUSES.includes(value) ? value : 'started';
+}
+
 function asArray(value) {
   return Array.isArray(value) ? value : [];
 }
@@ -68,7 +75,7 @@ function normalize(raw) {
       agentLabel: String(item.agentLabel || ''),
       command: String(item.command || ''),
       sessionId: String(item.sessionId || ''),
-      status: String(item.status || 'started'),
+      status: handoffStatus(item.status),
       error: String(item.error || ''),
       prompt: String(item.prompt || ''),
       createdAt: Number(item.createdAt) || Date.now(),
@@ -218,7 +225,7 @@ class Store {
       agentLabel: String(input.agentLabel || ''),
       command: String(input.command || ''),
       sessionId: String(input.sessionId || ''),
-      status: String(input.status || 'started'),
+      status: handoffStatus(input.status),
       error: String(input.error || ''),
       prompt: String(input.prompt || ''),
       createdAt: Date.now(),
@@ -231,7 +238,7 @@ class Store {
   updateHandoff(id, patch) {
     const record = this.data.handoffs.find((item) => item.id === id);
     if (!record) return null;
-    if (typeof patch.status === 'string') record.status = patch.status;
+    if (typeof patch.status === 'string') record.status = handoffStatus(patch.status);
     if (typeof patch.error === 'string') record.error = patch.error;
     if (typeof patch.sessionId === 'string') record.sessionId = patch.sessionId;
     if (patch.endedAt) record.endedAt = patch.endedAt;
@@ -290,6 +297,24 @@ class Store {
   sessionsForWorktree(worktreePath) {
     return this.data.sessions.filter((item) => item.worktreePath === worktreePath);
   }
+
+  /**
+   * 重启后调用：交接记录里还写着「已启动」的，如果它绑定的会话已经不在了，
+   * 就改成「已退出」。应用看不到用户有没有真的提交任务文本，所以不保留这类状态。
+   */
+  reconcileHandoffs() {
+    const now = Date.now();
+    let count = 0;
+    for (const record of this.data.handoffs) {
+      if (record.status !== 'started') continue;
+      const session = record.sessionId ? this.findSession(record.sessionId) : null;
+      if (session && session.state !== 'exited') continue;
+      record.status = 'exited';
+      record.endedAt = (session && session.exitedAt) || now;
+      count += 1;
+    }
+    return count;
+  }
 }
 
-module.exports = { Store, defaults, TASK_STATUSES, SCHEMA_VERSION };
+module.exports = { Store, defaults, TASK_STATUSES, HANDOFF_STATUSES, SCHEMA_VERSION };

@@ -9,8 +9,6 @@ const fs = require('node:fs');
 const git = require('./git');
 const { detectAgents, agentById } = require('./agents');
 
-const PROMPT_WRITE_DELAY = 1500;
-
 function fail(code, message, detail) {
   const err = new Error(message);
   err.code = code;
@@ -51,16 +49,16 @@ class WorkbenchService extends EventEmitter {
     this.agents = [];
     this.agentsCheckedAt = 0;
     this.busy = { creatingWorktree: false };
-    this.handoffTimers = new Map();
 
     this.terminals.on('data', (id, data) => this.emit('terminal-data', { id, data }));
     this.terminals.on('exit', (id, info) => this._onTerminalExit(id, info));
   }
 
-  /** 应用启动时调用：把上次还开着的会话标记为已退出。 */
+  /** 应用启动时调用：把上次还开着的会话标记为已退出，并让交接记录跟上会话的真实状态。 */
   bootstrap() {
     const marked = this.store.markRunningSessionsExited('应用已重启，会话随进程退出');
-    if (marked > 0) this.store.save();
+    const reconciled = this.store.reconcileHandoffs();
+    if (marked > 0 || reconciled > 0) this.store.save();
     return marked;
   }
 
@@ -156,8 +154,6 @@ class WorkbenchService extends EventEmitter {
 
   _closeAllSessions() {
     this.terminals.dispose();
-    for (const item of this.handoffTimers.values()) clearTimeout(item.timer);
-    this.handoffTimers.clear();
     this.store.data.sessions = [];
   }
 
@@ -373,7 +369,7 @@ class WorkbenchService extends EventEmitter {
     return { task, worktree, agent };
   }
 
-  /** 用户确认后才会走到这里：启动本机代理并把任务文本写进它的终端。 */
+  /** 用户确认后才会走到这里：只启动本机代理。任务文本由用户自己粘贴提交，应用不写入终端。 */
   startHandoff(input) {
     const payload = input || {};
     if (payload.confirmed !== true) {
@@ -423,40 +419,14 @@ class WorkbenchService extends EventEmitter {
     });
     this.store.updateTask(task.id, { status: 'doing' });
 
-    const timer = setTimeout(() => {
-      this.handoffTimers.delete(session.id);
-      if (!this.terminals.isAlive(session.id)) return;
-      this.terminals.write(session.id, `${prompt}\r`);
-      this.store.updateHandoff(handoff.id, { status: 'submitted' });
-      this._changed();
-    }, PROMPT_WRITE_DELAY);
-    if (typeof timer.unref === 'function') timer.unref();
-    this.handoffTimers.set(session.id, { timer, handoffId: handoff.id });
-
     this._changed();
     return { ok: true, handoff, session, worktreePath: worktree.path };
   }
 
   _onTerminalExit(id, info) {
-    const pending = this.handoffTimers.get(id);
-    if (pending) {
-      clearTimeout(pending.timer);
-      this.handoffTimers.delete(id);
-      const handoff = this.store.data.handoffs.find((item) => item.id === pending.handoffId);
-      if (handoff && handoff.status === 'started') {
-        this.store.updateHandoff(handoff.id, {
-          status: 'failed',
-          error: `代理在收到任务文本前就退出了（${info.reason}）`,
-          endedAt: Date.now(),
-        });
-      }
-    }
-    const session = this.store.findSession(id);
-    if (session && session.kind === 'agent') {
-      const handoff = this.store.data.handoffs.find((item) => item.sessionId === id);
-      if (handoff && handoff.status !== 'failed') {
-        this.store.updateHandoff(handoff.id, { status: 'exited', endedAt: Date.now() });
-      }
+    const handoff = this.store.data.handoffs.find((item) => item.sessionId === id);
+    if (handoff && handoff.status === 'started') {
+      this.store.updateHandoff(handoff.id, { status: 'exited', endedAt: Date.now() });
     }
     this.emit('terminal-exit', { id, info });
     this._changed();
@@ -464,10 +434,9 @@ class WorkbenchService extends EventEmitter {
 
   /** 应用退出前：杀掉所有终端进程，并把会话记为已退出。 */
   shutdown() {
-    for (const item of this.handoffTimers.values()) clearTimeout(item.timer);
-    this.handoffTimers.clear();
     this.terminals.dispose();
     this.store.markRunningSessionsExited('应用已退出');
+    this.store.reconcileHandoffs();
     try {
       this.store.save();
     } catch (err) {

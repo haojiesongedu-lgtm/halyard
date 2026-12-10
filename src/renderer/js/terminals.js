@@ -124,22 +124,45 @@
   function renderBanner(view) {
     const session = view.session;
     ns.clear(view.bannerEl);
-    if (session.state !== 'exited') return;
+    view.bannerEl.dataset.mode = 'none';
+    if (session.state === 'exited') {
+      view.bannerEl.dataset.mode = 'exited';
+      view.bannerEl.appendChild(
+        h('span', { class: 'grow' }, h('strong', { text: '会话已退出' }), ' ', describeExit(session), '，下面的内容已停止更新。')
+      );
+      view.bannerEl.appendChild(
+        h('button', {
+          class: 'btn btn-outline',
+          text: session.kind === 'agent' ? '重新交接' : '重新启动',
+          onclick: () => ns.app.onSessionRestart(session),
+        })
+      );
+      view.bannerEl.appendChild(
+        h('button', {
+          class: 'btn',
+          text: '关闭标签',
+          onclick: () => ns.app.onSessionClose(session),
+        })
+      );
+      return;
+    }
+    if (session.kind !== 'agent') return;
+    const prompt = ns.app.promptForSession(session.id);
+    if (!prompt) return;
+    view.bannerEl.dataset.mode = 'agent';
     view.bannerEl.appendChild(
-      h('span', { class: 'grow' }, h('strong', { text: '会话已退出' }), ' ', describeExit(session), '，下面的内容已停止更新。')
+      h(
+        'span',
+        { class: 'grow' },
+        h('strong', { text: '代理已启动' }),
+        ' 应用不会往终端里写任何内容，任务文本由你自己粘贴并回车提交。'
+      )
     );
     view.bannerEl.appendChild(
       h('button', {
         class: 'btn btn-outline',
-        text: session.kind === 'agent' ? '重新交接' : '重新启动',
-        onclick: () => ns.app.onSessionRestart(session),
-      })
-    );
-    view.bannerEl.appendChild(
-      h('button', {
-        class: 'btn',
-        text: '关闭标签',
-        onclick: () => ns.app.onSessionClose(session),
+        text: '复制任务文本',
+        onclick: () => ns.app.copyPrompt(prompt),
       })
     );
   }

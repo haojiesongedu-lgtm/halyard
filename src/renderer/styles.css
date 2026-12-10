@@ -275,6 +275,24 @@ textarea {
   color: var(--muted);
 }
 
+.field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+
+.field-head > label {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.btn-small {
+  height: 24px;
+  padding: 0 var(--s2);
+  font-size: var(--fs-xs);
+}
+
 .input,
 .select,
 .textarea {
@@ -607,6 +625,10 @@ textarea {
 }
 
 .term-pane[data-state='exited'] .term-banner {
+  display: flex;
+}
+
+.term-banner[data-mode='agent'] {
   display: flex;
 }
 
