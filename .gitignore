@@ -1,0 +1,9 @@
+node_modules/
+.toolchain/
+build/
+dist/
+out/
+screenshots/
+*.log
+.DS_Store
+src/renderer/vendor/

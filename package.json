@@ -1,0 +1,28 @@
+{
+  "name": "halyard-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Halyard — 本地单人开发工作台：Git worktree、真实 PTY 终端、任务记录与手动交接",
+  "main": "src/main/index.js",
+  "author": "HaoJieSong <haojiesong.edu@gmail.com>",
+  "license": "UNLICENSED",
+  "scripts": {
+    "postinstall": "node scripts/postinstall.js",
+    "start": "electron .",
+    "build": "node scripts/build.js",
+    "test": "node --test test/unit/*.test.js",
+    "test:e2e": "node test/e2e/run.js",
+    "verify": "node test/e2e/run.js --verbose"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "node-pty": "^1.1.0"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "@electron/rebuild": "^4.2.1",
+    "electron": "40.10.6",
+    "playwright-core": "^1.65.2"
+  }
+}
