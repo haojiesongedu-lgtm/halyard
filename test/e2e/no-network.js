@@ -1,8 +1,11 @@
 'use strict';
 
-// 端到端的联网守卫：通过 NODE_OPTIONS=--require 注入主进程，
-// 记录每一次 node:http / node:https 请求到 HALYARD_E2E_NET_LOG 指定的文件。
-// 只记录、不拦截；端到端结束时断言这个文件里没有任何请求记录。
+// 端到端的联网守卫：只在源码模式下通过命令行 `--require <本文件>`（必须放在应用路径之前，
+// 放在后面或用 -r 都不会在主进程加载）注入主进程，记录每一次 node:http / node:https 请求
+// 到 HALYARD_E2E_NET_LOG 指定的文件。
+// 加载时先写一行 `guard-loaded`，端到端据此确认守卫真的生效；统计请求时忽略这一行。
+// 只记录、不拦截。打包模式无法注入（Playwright 会删掉 NODE_OPTIONS，打包应用也不支持
+// --require），所以打包模式不声称有守卫。
 
 const fs = require('node:fs');
 const http = require('node:http');
@@ -24,6 +27,17 @@ function record(kind, target) {
     /* 记录失败不影响端到端结论 */
   }
 }
+
+function markLoaded() {
+  if (!logFile) return;
+  try {
+    fs.appendFileSync(logFile, 'guard-loaded\n');
+  } catch (err) {
+    /* 标记写不进去时，端到端会因找不到这一行而失败 */
+  }
+}
+
+markLoaded();
 
 for (const [name, mod] of [['http', http], ['https', https]]) {
   const originalRequest = mod.request;

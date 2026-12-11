@@ -51,8 +51,10 @@ function tempDir(prefix) {
 /* ---------------- 更新检查的注入传输 ---------------- */
 // 端到端不联网：更新流程全部走注入的模拟传输。
 // 另有两重保险：PATH 里放一个一旦被调用就会留下标记的假 gh；
-// 通过 NODE_OPTIONS=--require 注入联网守卫，把主进程里每一次 http/https 请求记进日志，
-// 最后断言这两份记录都不存在或为空。
+// 源码模式再通过命令行 `--require test/e2e/no-network.js`（放在应用路径之前）注入联网守卫，
+// 把主进程里每一次 http/https 请求记进日志，并断言守卫确实加载过（guard-loaded 行）。
+// 打包模式注入不了（Playwright 会删掉 NODE_OPTIONS，打包应用也不支持 --require），
+// 所以打包模式不声称有守卫，只用 fixture 调用日志和传输类型作证据。
 
 const GH_SHIM_DIR = tempDir('halyard-e2e-ghshim-');
 const GH_MARKER = path.join(GH_SHIM_DIR, 'gh-was-called');
@@ -66,10 +68,24 @@ fs.chmodSync(path.join(GH_SHIM_DIR, 'gh'), 0o755);
 const NET_GUARD = path.join(__dirname, 'no-network.js');
 const NET_DIR = tempDir('halyard-e2e-net-');
 const NET_LOG = path.join(NET_DIR, 'requests.log');
+const GUARD_MARK = 'guard-loaded';
+let updateEvidence = null;
+
+function netLogLines() {
+  if (!fs.existsSync(NET_LOG)) return [];
+  return fs
+    .readFileSync(NET_LOG, 'utf8')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function guardLoadCount() {
+  return netLogLines().filter((line) => line === GUARD_MARK).length;
+}
 
 function networkRequests() {
-  if (!fs.existsSync(NET_LOG)) return [];
-  return fs.readFileSync(NET_LOG, 'utf8').split('\n').filter(Boolean);
+  return netLogLines().filter((line) => line !== GUARD_MARK);
 }
 
 function writeFixture(dir, name, content) {
@@ -176,30 +192,41 @@ async function launch(options) {
   const env = Object.assign({}, process.env, { PATH: `${GH_SHIM_DIR}:${options.pathEnv}` });
   if (options.noPathFallback) env.HALYARD_NO_PATH_FALLBACK = '1';
   else delete env.HALYARD_NO_PATH_FALLBACK;
-  // 更新检查一律走注入的模拟传输；默认关掉自动检查，让每个步骤的结果可预期。
-  env.HALYARD_E2E = '1';
-  env.HALYARD_UPDATE_FIXTURE = options.updateFixture;
-  env.HALYARD_UPDATE_FIXTURE_LOG = options.updateLog;
-  if (options.backgroundUpdates) delete env.HALYARD_UPDATE_CHECK;
-  else env.HALYARD_UPDATE_CHECK = '0';
-  // 联网守卫：记录主进程里每一次 http/https 请求。
-  env.NODE_OPTIONS = `--require ${NET_GUARD}`;
+  // NODE_OPTIONS 会被 Playwright 的启动器删掉，这里也显式删掉，免得误以为它生效。
+  delete env.NODE_OPTIONS;
+  if (options.realStartup) {
+    // 真实启动路径：不注入模拟传输，也不打开任何测试开关，只关掉打包产物的自动检查。
+    delete env.HALYARD_E2E;
+    delete env.HALYARD_UPDATE_FIXTURE;
+    delete env.HALYARD_UPDATE_FIXTURE_LOG;
+    env.HALYARD_UPDATE_CHECK = '0';
+  } else {
+    // 更新检查一律走注入的模拟传输；默认关掉自动检查，让每个步骤的结果可预期。
+    env.HALYARD_E2E = '1';
+    env.HALYARD_UPDATE_FIXTURE = options.updateFixture;
+    env.HALYARD_UPDATE_FIXTURE_LOG = options.updateLog;
+    if (options.backgroundUpdates) delete env.HALYARD_UPDATE_CHECK;
+    else env.HALYARD_UPDATE_CHECK = '0';
+  }
   env.HALYARD_E2E_NET_LOG = NET_LOG;
+  const guardBefore = guardLoadCount();
+  const appArgs = [`--user-data-dir=${options.userDataDir}`];
   const app = await electron.launch(
     PACKAGED
-      ? {
-          executablePath: PACKAGED,
-          args: [`--user-data-dir=${options.userDataDir}`],
-          cwd: ROOT,
-          env,
-        }
-      : {
-          executablePath: ELECTRON,
-          args: [ROOT, `--user-data-dir=${options.userDataDir}`],
-          cwd: ROOT,
-          env,
-        }
+      ? { executablePath: PACKAGED, args: appArgs, cwd: ROOT, env }
+      : // 守卫必须放在应用路径之前才会进主进程；打包模式注入不了，所以不加。
+        { executablePath: ELECTRON, args: ['--require', NET_GUARD, ROOT, ...appArgs], cwd: ROOT, env }
   );
+  const mainOutput = [];
+  const child = app.process();
+  for (const stream of [child && child.stdout, child && child.stderr]) {
+    if (!stream) continue;
+    stream.on('data', (chunk) => {
+      for (const line of String(chunk).split('\n')) {
+        if (line.trim() && mainOutput.length < 400) mainOutput.push(line.trim());
+      }
+    });
+  }
   const page = await app.firstWindow();
   page.on('pageerror', (err) => consoleErrors.push(`pageerror: ${err.message}`));
   page.on('console', (msg) => {
@@ -207,11 +234,27 @@ async function launch(options) {
   });
   await page.waitForLoadState('domcontentloaded');
   await page.waitForSelector('.topbar');
-  return { app, page };
+  if (!PACKAGED) {
+    // 注入失败必须报错，不能让「没有记录到请求」变成一句空断言。
+    assert(
+      guardLoadCount() > guardBefore,
+      '联网守卫没有在主进程里加载（--require 注入失败），不能据此判断有没有联网'
+    );
+  }
+  return { app, page, mainOutput };
 }
 
 function getState(page) {
   return page.evaluate(() => window.halyard.invoke('state').then((res) => res.state));
+}
+
+async function waitForInstallGate(page, timeoutMs) {
+  const deadline = Date.now() + (timeoutMs || 15000);
+  for (;;) {
+    const state = await getState(page);
+    if (state.update.install.mode !== 'pending' || Date.now() > deadline) return state;
+    await page.waitForTimeout(200);
+  }
 }
 
 async function waitForText(page, text, timeout) {
@@ -889,18 +932,68 @@ async function phaseUpdates() {
     return `截图 ${path.basename(file)}；${state.update.message}（${state.update.detail}）`;
   })();
 
-  await step('整个更新流程走的是注入的模拟传输，没有调用 gh，也没有真实网络请求', async () => {
-    const calls = fixtureCalls('manual');
-    assert(calls >= 5, `模拟传输只被调用了 ${calls} 次`);
-    assert(!fs.existsSync(GH_MARKER), 'PATH 里的真实 gh 被调用了');
-    const requests = networkRequests();
-    assert(requests.length === 0, `出现了真实网络请求：${requests.join(' | ')}`);
-    const state = await getState(page);
-    assert(state.update.source === 'fixture', `传输来源是 ${state.update.source}`);
-    return `模拟传输被调用 ${calls} 次，gh 没有被调用，没有真实网络请求`;
-  })();
+  await step(
+    PACKAGED
+      ? '整个更新流程走的是注入的模拟传输，没有调用 gh（打包模式没有联网守卫）'
+      : '整个更新流程走的是注入的模拟传输，没有调用 gh，联网守卫已生效且没有记录到任何请求',
+    async () => {
+      const calls = fixtureCalls('manual');
+      assert(calls >= 5, `模拟传输只被调用了 ${calls} 次`);
+      assert(!fs.existsSync(GH_MARKER), 'PATH 里的真实 gh 被调用了');
+      const state = await getState(page);
+      assert(state.update.source === 'fixture', `传输来源是 ${state.update.source}`);
+      updateEvidence = { calls, source: state.update.source };
+      if (PACKAGED) {
+        return `模拟传输被调用 ${calls} 次，gh 没有被调用；打包模式没有联网守卫，不联网由 fixture 日志（调用 ${calls} 次）和 state.update.source === '${state.update.source}' 证明`;
+      }
+      assert(guardLoadCount() > 0, '联网守卫没有在主进程里加载');
+      const requests = networkRequests();
+      assert(requests.length === 0, `出现了真实网络请求：${requests.join(' | ')}`);
+      return `模拟传输被调用 ${calls} 次，gh 没有被调用，联网守卫已加载且没有记录到任何请求`;
+    }
+  )();
 
   await app.close();
+}
+
+/* ---------------- 阶段五：真实启动路径回归 ---------------- */
+// 0.1.1 的缺陷只有真实启动才会暴露：端到端一直带着 HALYARD_E2E 走注入分支，
+// 所以这里不注入模拟传输、不设任何测试开关，只关掉打包产物的自动联网检查。
+
+async function phaseRealStartup() {
+  log('\n阶段五：真实启动路径回归（不注入模拟传输，不设置测试开关）');
+  const dataDir = tempDir('halyard-e2e-real-');
+
+  await step('真实启动能开窗：更新模块用匿名传输、停在空闲，安装门控是手动下载，主进程没有报错', async () => {
+    // 启动本身放在步骤里：bootstrap 抛错时这里会如实失败，而不是让整个脚本悄悄中止。
+    const ctx = await launch({ userDataDir: dataDir, pathEnv: process.env.PATH, realStartup: true });
+    try {
+      const state = await waitForInstallGate(ctx.page, 15000);
+      assert(state.update.source === 'https', `传输来源是 ${state.update.source}`);
+      assert(state.update.status === 'idle', `状态是 ${state.update.status}`);
+      assert(state.update.install.mode === 'download', `安装路径是 ${state.update.install.mode}`);
+      // 先确认主进程输出确实被捕获，否则「没有报错」会是一句空断言。
+      await ctx.app.evaluate(() => {
+        process.stderr.write('halyard-e2e-main-output-probe\n');
+      });
+      await ctx.page.waitForTimeout(300);
+      assert(
+        ctx.mainOutput.some((line) => line.includes('halyard-e2e-main-output-probe')),
+        '主进程输出没有被捕获，不能据此判断有没有报错'
+      );
+      const bad = ctx.mainOutput.filter((line) =>
+        /TypeError|ReferenceError|is not a function|uncaughtException|UnhandledPromiseRejection/i.test(line)
+      );
+      assert(bad.length === 0, `主进程有报错：${bad.slice(0, 5).join(' | ')}`);
+      if (!PACKAGED) {
+        const requests = networkRequests();
+        assert(requests.length === 0, `真实启动出现了网络请求：${requests.join(' | ')}`);
+      }
+      return `传输来源 ${state.update.source}，状态 ${state.update.status}，安装路径 ${state.update.install.mode}，主进程没有报错`;
+    } finally {
+      await ctx.app.close();
+    }
+  })();
 }
 
 async function main() {
@@ -911,13 +1004,26 @@ async function main() {
   await phaseNoAgent();
   await phaseAgentExitsEarly();
   await phaseUpdates();
+  await phaseRealStartup();
 
-  await step('整个端到端没有调用 gh，也没有发起真实网络请求', async () => {
-    assert(!fs.existsSync(GH_MARKER), 'PATH 里的真实 gh 被调用了');
-    const requests = networkRequests();
-    assert(requests.length === 0, `出现了真实网络请求：${requests.join(' | ')}`);
-    return '假 gh 的标记文件不存在，联网守卫没有记录到任何请求';
-  })();
+  await step(
+    PACKAGED
+      ? '整个端到端没有调用 gh（打包模式没有联网守卫）'
+      : '整个端到端没有调用 gh，联网守卫已生效且没有记录到任何请求',
+    async () => {
+      assert(!fs.existsSync(GH_MARKER), 'PATH 里的真实 gh 被调用了');
+      if (PACKAGED) {
+        assert(updateEvidence && updateEvidence.calls >= 5, '更新阶段没有留下模拟传输的调用记录');
+        assert(updateEvidence.source === 'fixture', `更新阶段的传输来源是 ${updateEvidence.source}`);
+        return `假 gh 的标记文件不存在；打包模式没有联网守卫，不联网由 fixture 日志（调用 ${updateEvidence.calls} 次）和 state.update.source === '${updateEvidence.source}' 证明`;
+      }
+      const loads = guardLoadCount();
+      assert(loads > 0, '联网守卫没有在主进程里加载（--require 注入失败）');
+      const requests = networkRequests();
+      assert(requests.length === 0, `出现了真实网络请求：${requests.join(' | ')}`);
+      return `假 gh 的标记文件不存在，联网守卫加载 ${loads} 次，没有记录到任何请求`;
+    }
+  )();
 
   const failed = results.filter((item) => !item.ok);
   log(`\n共 ${results.length} 步，通过 ${results.length - failed.length}，失败 ${failed.length}，耗时 ${((Date.now() - started) / 1000).toFixed(1)}s`);

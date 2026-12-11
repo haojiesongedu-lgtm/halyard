@@ -140,9 +140,14 @@ npm run test:online          # 匿名真实探测：真的请求公开仓库，�
 HALYARD_E2E_APP="$PWD/build/Halyard-darwin-arm64/Halyard.app/Contents/MacOS/Halyard" npm run test:e2e   # 同一套流程跑在打包产物上
 ```
 
-端到端脚本用系统临时目录里的临时 Git 仓库和一个假代理命令，不会碰你的真实仓库。第一个阶段验证交接的三种情况：确认启动后等待 3 秒终端里也没有任务文本和回车、用户自己把任务文本粘贴进终端后代理能收到、代理启动后提前退出时记录为已退出。第二个阶段通过 `HALYARD_NO_PATH_FALLBACK=1` 和一个干净的 `PATH` 模拟「本机没有可用代理」。第三个阶段用一个启动后立刻退出的假代理验证「如实记录已退出」。第四个阶段验证更新检查与安装门控。
+端到端脚本用系统临时目录里的临时 Git 仓库和一个假代理命令，不会碰你的真实仓库。第一个阶段验证交接的三种情况：确认启动后等待 3 秒终端里也没有任务文本和回车、用户自己把任务文本粘贴进终端后代理能收到、代理启动后提前退出时记录为已退出。第二个阶段通过 `HALYARD_NO_PATH_FALLBACK=1` 和一个干净的 `PATH` 模拟「本机没有可用代理」。第三个阶段用一个启动后立刻退出的假代理验证「如实记录已退出」。第四个阶段验证更新检查与安装门控。第五个阶段是真实启动路径回归：不设 `HALYARD_E2E`、不注入模拟传输，只用 `HALYARD_UPDATE_CHECK=0` 关掉打包产物的自动检查，断言主窗口能开出来、更新模块用的是匿名传输且停在空闲、安装门控是手动下载、主进程没有报错——只走注入分支的端到端发现不了启动期的崩溃。
 
-更新阶段通过注入模拟传输运行：`HALYARD_E2E=1` 加 `HALYARD_UPDATE_FIXTURE=<json 文件>` 让应用改用模拟传输，`HALYARD_UPDATE_FIXTURE_LOG=<文件>` 记录每次调用，`HALYARD_UPDATE_CHECK=0` 关掉自动检查以保证结果可复现。fixture 除了 Release 列表，还能表达 HTTP 失败形态（404、403 + 限流响应头、500）和请求阶段错误（超时、网络错误）。脚本还放了两重保险：`PATH` 最前面有一个假的 `gh`（被调用就会留下标记），并通过 `NODE_OPTIONS=--require test/e2e/no-network.js` 注入联网守卫，把主进程里每一次 `http`/`https` 请求记进日志；结束时断言这两份记录都不存在或为空。因此这一阶段不联网，也不会调用 `gh`。
+更新阶段通过注入模拟传输运行：`HALYARD_E2E=1` 加 `HALYARD_UPDATE_FIXTURE=<json 文件>` 让应用改用模拟传输，`HALYARD_UPDATE_FIXTURE_LOG=<文件>` 记录每次调用，`HALYARD_UPDATE_CHECK=0` 关掉自动检查以保证结果可复现。fixture 除了 Release 列表，还能表达 HTTP 失败形态（404、403 + 限流响应头、500）和请求阶段错误（超时、网络错误）。脚本还放了两重保险：
+
+- `PATH` 最前面有一个假的 `gh`，一旦被调用就会留下标记文件；结束时断言它不存在。
+- 源码模式通过命令行 `--require test/e2e/no-network.js`（必须放在应用路径之前，放在后面或用 `-r` 都不会进主进程）注入联网守卫，把主进程里每一次 `http`/`https` 请求记进 `HALYARD_E2E_NET_LOG`。守卫加载时会先写一行 `guard-loaded`，端到端每次启动后都断言这行出现，统计请求时忽略它；注入失败会直接判失败，不会让「没有记录到请求」变成空断言。
+
+打包模式注入不了守卫（Playwright 的启动器会删掉 `NODE_OPTIONS`，打包应用也不支持 `--require`），所以打包模式的步骤不声称有守卫，不联网由 fixture 调用日志和 `state.update.source === 'fixture'` 证明。
 
 `npm run test:online` 不属于默认的 `npm test`：它会真的发起匿名请求（消耗 GitHub 匿名额度），并且断言最新正式版、zip 资产和 `latest-mac.yml` 都能匿名取到，同时打印限流响应头。它不使用 `gh`，也不发送任何 token。
 
