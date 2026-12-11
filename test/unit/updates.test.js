@@ -143,7 +143,7 @@ test('只有草稿和预发布时也如实说明', async () => {
   assert.match(state.detail, /草稿|预发布/);
 });
 
-for (const status of ['no-gh', 'not-authenticated', 'no-access', 'failed']) {
+for (const status of ['no-access', 'rate-limited', 'failed']) {
   test(`传输返回 ${status} 时状态和提示都保留下来`, async () => {
     const { service } = newService({ transport: failTransport(status) });
     const state = await service.check({ manual: true });
@@ -340,23 +340,6 @@ test('更新器 error 事件里的文本同样脱敏', async () => {
   assert.equal(JSON.stringify(state).includes('gho_abcdefghijklmnop'), false);
 });
 
-test('下载时拿不到凭据：退回下载入口，不再重试更新器', async () => {
-  const { service, updater } = newService();
-  await service.prepare();
-  await service.check({ manual: true });
-  updater.downloadUpdate = async () => {
-    const err = new Error('拿不到 gh 凭据，无法下载更新。');
-    err.code = 'UPDATE_CREDENTIALS_UNAVAILABLE';
-    throw err;
-  };
-  await assert.rejects(() => service.download(), (err) => err.code === 'UPDATE_DOWNLOAD_FAILED');
-  const state = service.state();
-  assert.equal(state.install.mode, 'download');
-  assert.match(state.install.reason, /gh 凭据/);
-  await assert.rejects(() => service.install({ confirmed: true }), (err) => err.code === 'UPDATE_INSTALL_UNAVAILABLE');
-  assert.equal(updater.calls.quitAndInstall, 0);
-});
-
 test('安装必须由用户明确确认：没有确认就什么都不做', async () => {
   const { service, updater, created } = newService();
   await service.prepare();
@@ -383,7 +366,7 @@ test('安装前会列出将被终止的运行中会话', async () => {
   assert.equal(preview.running[0].id, 's1');
 });
 
-test('拿不到凭据时退回下载入口，并且不再重试创建更新器', async () => {
+test('更新器创建失败时退回下载入口，并且不再重试创建更新器', async () => {
   let created = 0;
   const { service } = newService({
     createUpdater: async () => {
@@ -396,7 +379,7 @@ test('拿不到凭据时退回下载入口，并且不再重试创建更新器',
   await assert.rejects(() => service.download(), (err) => err.code === 'UPDATE_INSTALL_UNAVAILABLE');
   assert.equal(created, 1);
   assert.equal(service.state().install.mode, 'download');
-  assert.match(service.state().install.reason, /gh 凭据|更新器不可用/);
+  assert.match(service.state().install.reason, /更新器不可用/);
   await assert.rejects(() => service.download(), (err) => err.code === 'UPDATE_INSTALL_UNAVAILABLE');
   assert.equal(created, 1);
 });

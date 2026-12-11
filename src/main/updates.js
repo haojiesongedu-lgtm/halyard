@@ -142,7 +142,7 @@ class UpdateService extends EventEmitter {
         this._gate = gate;
       });
     }
-    // 探测只做一次，但结果以当前值为准：下载时凭据失效会把门控降级成下载入口。
+    // 探测只做一次，但结果以当前值为准：更新器创建失败会把门控降级成下载入口。
     return this._gatePromise.then(() => this._gate);
   }
 
@@ -238,7 +238,7 @@ class UpdateService extends EventEmitter {
     }
     if (!updater) {
       this._updaterFailed = true;
-      this._gate = { mode: 'download', reason: '拿不到 gh 凭据或更新器不可用，已改为手动下载。', detail: '' };
+      this._gate = { mode: 'download', reason: '更新器不可用，已改为手动下载。', detail: '' };
       this._changed();
       return null;
     }
@@ -284,12 +284,6 @@ class UpdateService extends EventEmitter {
     try {
       await updater.downloadUpdate();
     } catch (err) {
-      if (err && err.code === 'UPDATE_CREDENTIALS_UNAVAILABLE') {
-        // 凭据没了：退回 GitHub 下载入口，不再重试更新器。
-        this._updater = null;
-        this._updaterFailed = true;
-        this._gate = { mode: 'download', reason: '拿不到 gh 凭据，已改为手动下载。', detail: '' };
-      }
       const message = redactSecrets(err && err.message ? err.message : '未知错误');
       this._download = {
         state: 'failed',

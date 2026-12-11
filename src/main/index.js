@@ -6,10 +6,9 @@ const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const { Store } = require('./store');
 const { TerminalManager } = require('./pty');
 const { WorkbenchService, errorPayload, fail } = require('./service');
-const { defaultPathEnv } = require('./agents');
 const { probeSignature } = require('./signature');
 const { UpdateService } = require('./updates');
-const { createGhTransport, createFixtureTransport } = require('./update-transport');
+const { createAnonymousTransport, createFixtureTransport } = require('./update-transport');
 const { createElectronUpdater } = require('./updater-electron');
 const { isSafeGithubUrl, pickDownloadUrl } = require('./update-url');
 
@@ -165,14 +164,15 @@ function appBundlePath() {
 }
 
 function createUpdateTransport() {
-  // 端到端测试用注入的模拟传输：不联网、不调用真实 gh。
+  // 端到端测试用注入的模拟传输：不联网。
   if (process.env.HALYARD_E2E === '1' && process.env.HALYARD_UPDATE_FIXTURE) {
     return createFixtureTransport({
       fixtureFile: process.env.HALYARD_UPDATE_FIXTURE,
       logFile: process.env.HALYARD_UPDATE_FIXTURE_LOG || '',
     });
   }
-  return createGhTransport({ repo: UPDATE_REPO, pathEnv: defaultPathEnv() });
+  // 匿名请求公开仓库：地址只来自内置常量 UPDATE_REPO，不带任何凭据。
+  return createAnonymousTransport({ repo: UPDATE_REPO, version: app.getVersion() });
 }
 
 function bootstrap() {
@@ -195,7 +195,7 @@ function bootstrap() {
     // HALYARD_UPDATE_CHECK=0 可以关掉打包产物的自动检查。
     background: packaged && process.env.HALYARD_UPDATE_CHECK !== '0',
     probeSignature: () => probeSignature({ appPath: appBundlePath(), packaged }),
-    createUpdater: packaged ? (options) => createElectronUpdater(Object.assign({ pathEnv: defaultPathEnv() }, options)) : null,
+    createUpdater: packaged ? (options) => createElectronUpdater(options) : null,
     listRunningSessions: () => service.runningSessions(),
     beforeInstall: async () => {
       service.shutdown();

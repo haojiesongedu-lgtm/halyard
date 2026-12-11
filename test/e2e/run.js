@@ -49,8 +49,10 @@ function tempDir(prefix) {
 }
 
 /* ---------------- 更新检查的注入传输 ---------------- */
-// 端到端不联网、不调用真实 gh：更新流程全部走注入的模拟传输，
-// PATH 里放一个一旦被调用就会留下标记的假 gh，最后断言标记不存在。
+// 端到端不联网：更新流程全部走注入的模拟传输。
+// 另有两重保险：PATH 里放一个一旦被调用就会留下标记的假 gh；
+// 通过 NODE_OPTIONS=--require 注入联网守卫，把主进程里每一次 http/https 请求记进日志，
+// 最后断言这两份记录都不存在或为空。
 
 const GH_SHIM_DIR = tempDir('halyard-e2e-ghshim-');
 const GH_MARKER = path.join(GH_SHIM_DIR, 'gh-was-called');
@@ -61,15 +63,32 @@ fs.writeFileSync(
 );
 fs.chmodSync(path.join(GH_SHIM_DIR, 'gh'), 0o755);
 
+const NET_GUARD = path.join(__dirname, 'no-network.js');
+const NET_DIR = tempDir('halyard-e2e-net-');
+const NET_LOG = path.join(NET_DIR, 'requests.log');
+
+function networkRequests() {
+  if (!fs.existsSync(NET_LOG)) return [];
+  return fs.readFileSync(NET_LOG, 'utf8').split('\n').filter(Boolean);
+}
+
 function writeFixture(dir, name, content) {
   const file = path.join(dir, name);
   fs.writeFileSync(file, `${JSON.stringify(content, null, 2)}\n`);
   return file;
 }
 
-function ghResponse(status, body) {
-  const text = { 200: 'OK', 403: 'Forbidden', 404: 'Not Found' }[status] || '';
-  return `HTTP/2.0 ${status} ${text}\r\nContent-Type: application/json; charset=utf-8\r\n\r\n${JSON.stringify(body)}`;
+function httpFixture(status, body, headers) {
+  return { kind: 'http', status, headers: headers || {}, body };
+}
+
+function rateLimitFixture() {
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  return httpFixture(
+    403,
+    { message: 'API rate limit exceeded for 203.0.113.5' },
+    { 'x-ratelimit-limit': '60', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(reset) }
+  );
 }
 
 function releaseFixture(overrides) {
@@ -163,6 +182,9 @@ async function launch(options) {
   env.HALYARD_UPDATE_FIXTURE_LOG = options.updateLog;
   if (options.backgroundUpdates) delete env.HALYARD_UPDATE_CHECK;
   else env.HALYARD_UPDATE_CHECK = '0';
+  // 联网守卫：记录主进程里每一次 http/https 请求。
+  env.NODE_OPTIONS = `--require ${NET_GUARD}`;
+  env.HALYARD_E2E_NET_LOG = NET_LOG;
   const app = await electron.launch(
     PACKAGED
       ? {
@@ -720,7 +742,7 @@ async function clickCheckUpdate(page) {
 }
 
 async function phaseUpdates() {
-  log('\n阶段四：更新检查与安装门控（注入模拟传输，不联网、不调用真实 gh）');
+  log('\n阶段四：更新检查与安装门控（注入模拟传输，不联网、不调用 gh）');
   const dir = tempDir('halyard-e2e-updates-');
   const signed = appIsSigned();
   const expectMode = signed ? 'updater' : 'download';
@@ -816,12 +838,11 @@ async function phaseUpdates() {
     return `截图 ${path.basename(file)}；${state.update.message}`;
   })();
 
-  await step('检查失败时明确提示失败原因，不静默', async () => {
+  await step('网络失败时明确提示失败原因，不静默', async () => {
     writeFixture(dir, 'manual.json', {
-      kind: 'gh',
-      code: 1,
-      stdout: '',
-      stderr: 'dial tcp: lookup api.github.com: no such host',
+      kind: 'error',
+      code: 'ENOTFOUND',
+      message: 'getaddrinfo ENOTFOUND api.github.com',
     });
     await clickCheckUpdate(page);
     await page.waitForFunction(() => {
@@ -833,18 +854,13 @@ async function phaseUpdates() {
     const tone = await page.getAttribute('.update-status', 'data-tone');
     assert(tone === 'bad', `失败状态的语气是 ${tone}`);
     const detail = await page.textContent('.update-detail');
-    assert(detail.includes('no such host'), `没有显示失败原因：${detail}`);
+    assert(detail.includes('ENOTFOUND'), `没有显示失败原因：${detail}`);
     const file = await shot(page, '11-update-failed.png');
     return `截图 ${path.basename(file)}；${state.update.message}（${state.update.detail}）`;
   })();
 
-  await step('私有仓库返回 404 时明确提示无访问权限', async () => {
-    writeFixture(dir, 'manual.json', {
-      kind: 'gh',
-      code: 1,
-      stdout: ghResponse(404, { message: 'Not Found', status: '404' }),
-      stderr: 'gh: Not Found (HTTP 404)',
-    });
+  await step('仓库不存在或已不是公开仓库（404）时明确提示无访问权限', async () => {
+    writeFixture(dir, 'manual.json', httpFixture(404, { message: 'Not Found', status: '404' }));
     await clickCheckUpdate(page);
     await page.waitForFunction(() => {
       const node = document.querySelector('.update-status');
@@ -856,13 +872,32 @@ async function phaseUpdates() {
     return `截图 ${path.basename(file)}；${state.update.message}`;
   })();
 
-  await step('整个更新流程走的是注入的模拟传输，没有调用真实 gh', async () => {
+  await step('匿名额度用完（403 + 限流响应头）时明确提示限流和重试时间', async () => {
+    writeFixture(dir, 'manual.json', rateLimitFixture());
+    await clickCheckUpdate(page);
+    await page.waitForFunction(() => {
+      const node = document.querySelector('.update-status');
+      return node && node.textContent.includes('额度用完');
+    });
+    const state = await getState(page);
+    assert(state.update.status === 'rate-limited', `状态是 ${state.update.status}`);
+    const tone = await page.getAttribute('.update-status', 'data-tone');
+    assert(tone === 'bad', `限流状态的语气是 ${tone}`);
+    const detail = await page.textContent('.update-detail');
+    assert(detail.includes('之后重试'), `没有显示重试时间：${detail}`);
+    const file = await shot(page, '13-update-rate-limited.png');
+    return `截图 ${path.basename(file)}；${state.update.message}（${state.update.detail}）`;
+  })();
+
+  await step('整个更新流程走的是注入的模拟传输，没有调用 gh，也没有真实网络请求', async () => {
     const calls = fixtureCalls('manual');
-    assert(calls >= 4, `模拟传输只被调用了 ${calls} 次`);
+    assert(calls >= 5, `模拟传输只被调用了 ${calls} 次`);
     assert(!fs.existsSync(GH_MARKER), 'PATH 里的真实 gh 被调用了');
+    const requests = networkRequests();
+    assert(requests.length === 0, `出现了真实网络请求：${requests.join(' | ')}`);
     const state = await getState(page);
     assert(state.update.source === 'fixture', `传输来源是 ${state.update.source}`);
-    return `模拟传输被调用 ${calls} 次，真实 gh 没有被调用`;
+    return `模拟传输被调用 ${calls} 次，gh 没有被调用，没有真实网络请求`;
   })();
 
   await app.close();
@@ -877,9 +912,11 @@ async function main() {
   await phaseAgentExitsEarly();
   await phaseUpdates();
 
-  await step('整个端到端没有调用真实 gh', async () => {
+  await step('整个端到端没有调用 gh，也没有发起真实网络请求', async () => {
     assert(!fs.existsSync(GH_MARKER), 'PATH 里的真实 gh 被调用了');
-    return '假 gh 的标记文件不存在';
+    const requests = networkRequests();
+    assert(requests.length === 0, `出现了真实网络请求：${requests.join(' | ')}`);
+    return '假 gh 的标记文件不存在，联网守卫没有记录到任何请求';
   })();
 
   const failed = results.filter((item) => !item.ok);

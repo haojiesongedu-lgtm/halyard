@@ -4,7 +4,7 @@
 
 首版只做本地：不联网、不做云同步、不做多人协作、不做远端执行、不做自动化流水线。应用不会自动启动任何代理，交接必须由你确认后才会发生；确认之后应用只启动代理，不会往终端里写任何内容。
 
-唯一的联网行为是更新检查：它只在你本机已经有 `gh` 登录的前提下，通过 `gh` 命令读这个仓库的 Release，不会保存、写入或打印任何凭据。
+唯一的联网行为是更新检查：它匿名请求公开仓库 `haojiesongedu-lgtm/halyard` 的 Release 元数据，不需要安装或登录 `gh`，也不读取、发送或保存任何 token。
 
 ## 功能
 
@@ -63,9 +63,9 @@ xcrun stapler staple "build/Halyard-darwin-arm64/Halyard.app"
 node scripts/release-assets.js
 ```
 
-`node scripts/release-assets.js` 生成两份需要上传到 Release 的资产（`dist/` 目录，不进版本库）：
+`node scripts/release-assets.js` 生成两份需要上传到 Release 的资产（`dist/` 目录，不进版本库）。0.1.2 的两份资产名是：
 
-- `Halyard-<version>-mac-<arch>.zip` — 用 `/usr/bin/ditto -c -k --sequesterRsrc --keepParent` 压缩的 `.app`
+- `Halyard-0.1.2-mac-arm64.zip` — 用 `/usr/bin/ditto -c -k --sequesterRsrc --keepParent` 压缩的 `.app`
 - `latest-mac.yml` — electron-updater 读取的清单（版本、文件名、sha512、大小、发布日期）
 
 签名与公证要用到的**真实**环境变量名（按你实际使用的工具而定，仓库里不保存任何值）：
@@ -77,15 +77,31 @@ node scripts/release-assets.js
 | `APPLE_TEAM_ID` | 开发者团队 ID |
 | `APPLE_API_KEY` / `APPLE_API_KEY_ID` / `APPLE_API_ISSUER` | 改用 App Store Connect API Key 公证时使用 |
 | `CSC_LINK` / `CSC_KEY_PASSWORD` | 用 electron-builder 做签名时的身份文件与私钥密码 |
-| `GH_TOKEN` / `GITHUB_TOKEN` | 发布 Release 时使用；**应用自身不读取它们做更新检查** |
+| `GH_TOKEN` / `GITHUB_TOKEN` | 只在你手动上传 Release 资产时使用；**应用自身从不读取它们** |
+
+### 签名打包需要什么
+
+签名、公证、发布三步各自的前置条件（现状是本机核查结果，2026-12-11）：
+
+| 前置条件 | 现状 | 还缺什么 |
+|---|---|---|
+| Developer ID Application 签名身份 | `security find-identity -v -p codesigning` → `0 valid identities found` | 一个有效的 **Developer ID Application** 证书（需要付费的 Apple Developer Program 账号），装进登录钥匙串并解锁 |
+| 公证凭据 | `APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`、`APPLE_API_KEY`、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER`、`CSC_LINK`、`CSC_KEY_PASSWORD` 全部未设置 | 上面任选一套：Apple ID + App 专用密码 + Team ID，或者 App Store Connect API Key（`.p8` 文件、Key ID、Issuer ID） |
+| 公证与装订工具 | `xcrun notarytool`、`xcrun stapler` 都在 `/Library/Developer/CommandLineTools` 里可用 | 不缺工具；`notarytool submit` 仍然需要上面的凭据 |
+| 完整 Xcode | 只装了 Command Line Tools | 用 `notarytool` 公证不需要完整 Xcode；只有需要 `altool` 或 Xcode 专属工具时才要装 |
+| 发布 | 仓库 `haojiesongedu-lgtm/halyard` 已是公开仓库，v0.1.1 已发布 | 上传 0.1.2 的两份资产并发布 Release 需要有写权限的账号；这一步只能人工做，应用不会代劳 |
+
+没有签名身份时，`npm run build` 产出的应用是未签名的：门控不会放行，只提供「在 GitHub 下载」和「打开发布页」。
 
 ## 更新检查
 
 - **版本号来源**：界面显示的版本和更新检查用的是同一个值（`package.json` 的 `version`，运行时取 `app.getVersion()`）。
 - **检查时机**：打包产物启动约 10 秒后自动检查一次，之后每 6 小时检查一次。侧栏底部的「检查更新」随时可以手动检查；手动检查一定有可见反馈。
 - **从源码运行**：默认不做后台联网检查（手动检查仍然可用）。`HALYARD_UPDATE_CHECK=0` 可以关掉打包产物的自动检查。
-- **检查方式**：只调用本机已有的 `gh`（`gh api --include repos/<owner>/<repo>/releases?per_page=30`），复用你现有的 gh 登录；应用不附带、不写入、不打印任何 token。
-- **状态**：检查中、已是最新、发现新版本、仓库还没有发布、检查失败（网络等）、本机没有 gh、gh 未登录、没有访问权限（404/403）。失败和无权限都会在侧栏底部如实显示，不会静默。
+- **检查方式**：匿名 HTTPS 请求固定地址 `https://api.github.com/repos/haojiesongedu-lgtm/halyard/releases?per_page=30`。主机和路径只来自内置常量，不来自任何输入或配置；**不需要安装或登录 `gh`，不读取 `GH_TOKEN` / `GITHUB_TOKEN` / 钥匙串，请求头里没有 `Authorization`**。请求头只有 `Accept: application/vnd.github+json`、`X-GitHub-Api-Version: 2022-11-28`、`User-Agent: Halyard/<版本>`；不跟随重定向。
+- **超时与上限**：空闲 10 秒、总 15 秒超时，超时会中止请求并提示「超时」；响应体上限 8 MB，超限按失败处理。
+- **匿名限流**：GitHub 匿名接口按 IP 每小时 60 次。额度用完时（403/429 且 `x-ratelimit-remaining: 0`，或正文提到 rate limit）状态是「限流」，提示里会用 `x-ratelimit-reset` 换算成本地时间写明几点之后可以重试。
+- **状态**：检查中、已是最新、发现新版本、仓库还没有发布、检查失败（网络、超时、HTTP 状态码）、限流、没有访问权限（404：仓库不存在或已不是公开的）。失败、限流和无权限都会在侧栏底部如实显示，不会静默。
 - **版本比较**：去掉前缀 `v` 的语义化版本比较，`0.1.10 > 0.1.9`；相同即最新，更旧的不提示；草稿和预发布不参与「最新」。
 - **有新版本时**：窗口顶部出现一条非侵入的提示条，给出版本号、更新说明、发布日期和操作按钮；点「稍后」收起后，侧栏状态仍然如实显示有新版本。
 
@@ -97,11 +113,12 @@ node scripts/release-assets.js
 |---|---|
 | 通过 codesign 校验、非 ad-hoc、有 `TeamIdentifier`、签名链里有 Developer ID Application | 提示条给「下载更新」；下载只在你点击时开始；安装和重启需要你再次确认 |
 | 未签名、ad-hoc、校验失败、没有团队标识、不是 Developer ID 签名（例如 Apple Development 证书）、探测本身失败、从源码运行 | 绝不下载、绝不替换应用、绝不调用安装或重启；只给「在 GitHub 下载」和「打开发布页」 |
-| 已签名但拿不到 gh 凭据 | 退回「在 GitHub 下载」 |
+| 已签名但更新器不可用 | 退回「在 GitHub 下载」 |
 
+- 签名包的自动下载用公开的 GitHub provider：feed 固定为 `{ provider: 'github', owner, repo }`，不带 `private`、不带 `token`，创建时显式 `setFeedURL`，不依赖 `app-update.yml`。electron-updater 6.8.11 在这种配置下不会去读环境变量里的 token，也不需要任何凭据。
 - 打开外部链接前会校验：必须是 `https`，且主机是 `github.com`，否则拒绝打开。
 - 安装确认弹层会列出将被结束的运行中终端会话；取消就什么都不做。
-- 签名路径的凭据只在内存里用一次：每次下载开始时才从 gh 登录读取，下载结束（成功或失败）立刻从更新器状态里清掉；不写磁盘、不写日志、不传给渲染进程（来自更新器的错误文本显示前先脱敏）。
+- 来自更新器的错误文本在显示前先脱敏（去掉 URL 里的 userinfo 和查询串、去掉 GitHub 凭据形式的串）；更新器日志整体静音，不写磁盘。
 - **任何情况下都不会静默替换未签名的应用。**
 
 ### 有签名之后还要重新验证什么
@@ -109,7 +126,7 @@ node scripts/release-assets.js
 这台机器没有 Developer ID，签名路径只做过注入测试，下面这些必须在真实签名产物上再跑一遍：
 
 1. 门控给出的是「下载更新」而不是「在 GitHub 下载」：`codesign --verify --deep --strict` 通过、`Signature` 不是 adhoc、有 `TeamIdentifier`、并且 `codesign -dv --verbose=4` 的签名链里有 `Authority=Developer ID Application: …`。签名后要重新签**整个 `.app`**（只签可执行文件不够），并确认 `codesign --verify --deep --strict` 通过；公证之后再用 `spctl --assess --type execute -vv` 复核。`codesign --verify --deep --strict` 不通过的产物，门控一律不放行。
-2. electron-updater 能从私有仓库读到 `latest-mac.yml` 并下载 zip（资产齐全、gh 登录可用）。
+2. electron-updater 能匿名从公开仓库读到 `latest-mac.yml` 并下载 zip（资产齐全、无需任何凭据）。
 3. 下载进度显示正确；安装确认弹层在有运行中终端时会列出这些会话；确认后能完成安装并重启。
 4. 重启后原有的恢复逻辑仍然正常（项目、工作区、任务、交接记录、已退出的终端）。
 5. 回归：未签名构建仍然只给 GitHub 下载入口，绝不下载或替换。
@@ -117,14 +134,17 @@ node scripts/release-assets.js
 ## 测试
 
 ```sh
-npm test                     # 单元测试（node --test）
+npm test                     # 单元测试（node --test，默认完全离线）
 npm run test:e2e             # 端到端：真实 Electron 窗口走完整流程并截图到 screenshots/
+npm run test:online          # 匿名真实探测：真的请求公开仓库，确认 releases API、zip 资产、latest-mac.yml 匿名可取
 HALYARD_E2E_APP="$PWD/build/Halyard-darwin-arm64/Halyard.app/Contents/MacOS/Halyard" npm run test:e2e   # 同一套流程跑在打包产物上
 ```
 
 端到端脚本用系统临时目录里的临时 Git 仓库和一个假代理命令，不会碰你的真实仓库。第一个阶段验证交接的三种情况：确认启动后等待 3 秒终端里也没有任务文本和回车、用户自己把任务文本粘贴进终端后代理能收到、代理启动后提前退出时记录为已退出。第二个阶段通过 `HALYARD_NO_PATH_FALLBACK=1` 和一个干净的 `PATH` 模拟「本机没有可用代理」。第三个阶段用一个启动后立刻退出的假代理验证「如实记录已退出」。第四个阶段验证更新检查与安装门控。
 
-更新阶段通过注入模拟传输运行：`HALYARD_E2E=1` 加 `HALYARD_UPDATE_FIXTURE=<json 文件>` 让应用改用模拟传输，`HALYARD_UPDATE_FIXTURE_LOG=<文件>` 记录每次调用，`HALYARD_UPDATE_CHECK=0` 关掉自动检查以保证结果可复现。脚本还会在 `PATH` 最前面放一个假的 `gh`：如果应用真的调用了 `gh`，标记文件就会出现，测试会失败。因此这一阶段不联网，也不会调用真实的 `gh`。
+更新阶段通过注入模拟传输运行：`HALYARD_E2E=1` 加 `HALYARD_UPDATE_FIXTURE=<json 文件>` 让应用改用模拟传输，`HALYARD_UPDATE_FIXTURE_LOG=<文件>` 记录每次调用，`HALYARD_UPDATE_CHECK=0` 关掉自动检查以保证结果可复现。fixture 除了 Release 列表，还能表达 HTTP 失败形态（404、403 + 限流响应头、500）和请求阶段错误（超时、网络错误）。脚本还放了两重保险：`PATH` 最前面有一个假的 `gh`（被调用就会留下标记），并通过 `NODE_OPTIONS=--require test/e2e/no-network.js` 注入联网守卫，把主进程里每一次 `http`/`https` 请求记进日志；结束时断言这两份记录都不存在或为空。因此这一阶段不联网，也不会调用 `gh`。
+
+`npm run test:online` 不属于默认的 `npm test`：它会真的发起匿名请求（消耗 GitHub 匿名额度），并且断言最新正式版、zip 资产和 `latest-mac.yml` 都能匿名取到，同时打印限流响应头。它不使用 `gh`，也不发送任何 token。
 
 ## 代理探测
 

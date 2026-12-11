@@ -1,30 +1,31 @@
 'use strict';
 
-// 更新检查的传输层：默认用本机已有的 gh 登录读取私有仓库的 Release 元数据。
-// 不读、不写、不记录任何凭据；gh 自己用用户已经登录的凭据。
-// 测试时整体换成注入的传输（见 createFixtureTransport），不联网也不调用真实 gh。
+// 更新检查的传输层：匿名 HTTPS 读取公开 GitHub 仓库的 Release 元数据。
+// 不依赖 gh、不读任何 token、绝不发送 Authorization；主机和路径只来自内置常量。
+// 测试时整体换成注入的传输（见 createFixtureTransport），不联网。
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
-const { findExecutable } = require('./agents');
+const https = require('node:https');
 const { parseVersion, compareVersions } = require('./version');
 
-const DEFAULT_TIMEOUT_MS = 20000;
+const API_HOST = 'api.github.com';
 const MAX_RELEASES = 30;
+const IDLE_TIMEOUT_MS = 10000;
+const TOTAL_TIMEOUT_MS = 15000;
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const GITHUB_API_VERSION = '2022-11-28';
+// owner/repo 只允许出现在 GitHub 名称里的字符，路径绝不可能被拼出别的主机或目录。
+const SAFE_SEGMENT = /^[A-Za-z0-9._-]+$/;
 
 const MESSAGES = {
-  'no-gh': {
-    message: '本机没有找到 gh 命令，无法检查更新。',
-    detail: '更新检查只使用你已有的 gh 登录。安装 GitHub CLI 并执行 gh auth login 后重试。',
-  },
-  'not-authenticated': {
-    message: 'gh 还没有登录，无法检查更新。',
-    detail: '在终端里执行 gh auth login 登录后重试。',
-  },
   'no-access': {
     message: '没有访问这个仓库的权限，无法检查更新。',
-    detail: '确认 gh 登录的账号能读取这个私有仓库；无权限时 GitHub 会返回 404 或 403。',
+    detail: '仓库不存在，或者已经不是公开仓库。',
+  },
+  'rate-limited': {
+    message: '匿名更新的额度用完了，暂时无法检查更新。',
+    detail: 'GitHub 匿名接口按 IP 每小时 60 次。',
   },
   failed: {
     message: '检查更新失败。',
@@ -44,129 +45,188 @@ function truncate(text, max) {
   return value.length > max ? `${value.slice(0, max)}…` : value;
 }
 
-/** 把 `gh api --include` 的输出拆成响应头和正文。 */
-function splitResponse(stdout) {
-  const text = String(stdout || '');
-  const crlf = text.indexOf('\r\n\r\n');
-  const lf = text.indexOf('\n\n');
-  let index = -1;
-  let skip = 2;
-  if (crlf !== -1 && (lf === -1 || crlf < lf)) {
-    index = crlf;
-    skip = 4;
-  } else if (lf !== -1) {
-    index = lf;
-  }
-  if (index === -1) return { headers: '', body: text };
-  return { headers: text.slice(0, index), body: text.slice(index + skip) };
+function failed(detail) {
+  return { ok: false, status: 'failed', message: MESSAGES.failed.message, detail: detail || MESSAGES.failed.detail };
 }
 
-function httpStatus(headers) {
-  const match = /^HTTP\/[\d.]+\s+(\d{3})\b/m.exec(String(headers || ''));
-  return match ? Number(match[1]) : 0;
+function headerValue(headers, name) {
+  if (!headers) return undefined;
+  const target = String(name).toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (String(key).toLowerCase() === target) return headers[key];
+  }
+  return undefined;
 }
 
-/**
- * 把一次 gh 调用的结果解释成「有 Release 列表」或「某种失败」。
- * @param {{code: number, stdout: string, stderr: string, error?: Error}} result
- */
-function interpretGhResult(result) {
-  const code = result && typeof result.code === 'number' ? result.code : 1;
-  const stdout = (result && result.stdout) || '';
-  const stderr = (result && result.stderr) || '';
-  const { headers, body } = splitResponse(stdout);
-  const status = httpStatus(headers);
+/** 只接受内置常量形式的仓库信息；拼不出合法地址时返回 null。 */
+function releasesUrl(repo) {
+  const owner = repo && typeof repo.owner === 'string' ? repo.owner : '';
+  const name = repo && typeof repo.repo === 'string' ? repo.repo : '';
+  if (!SAFE_SEGMENT.test(owner) || !SAFE_SEGMENT.test(name)) return null;
+  return new URL(`https://${API_HOST}/repos/${owner}/${name}/releases?per_page=${MAX_RELEASES}`);
+}
 
-  if (result && result.error && result.error.code === 'ENOENT') {
-    return { ok: false, status: 'no-gh', ...MESSAGES['no-gh'] };
-  }
-
-  if (status === 200 || (status === 0 && code === 0)) {
-    let parsed;
-    try {
-      parsed = JSON.parse(body || '[]');
-    } catch (err) {
-      return {
-        ok: false,
-        status: 'failed',
-        message: MESSAGES.failed.message,
-        detail: `gh 返回的内容不是合法的 JSON：${truncate(firstLine(body), 120)}`,
-      };
-    }
-    if (!Array.isArray(parsed)) {
-      return {
-        ok: false,
-        status: 'failed',
-        message: MESSAGES.failed.message,
-        detail: 'gh 返回的 Release 列表格式不对。',
-      };
-    }
-    return { ok: true, releases: parsed };
-  }
-
-  const text = `${stderr}\n${stdout}`;
-  if (status === 401 || (status === 0 && /not logged in|gh auth login|authentication required|GH_TOKEN|GITHUB_TOKEN/i.test(text))) {
-    return { ok: false, status: 'not-authenticated', ...MESSAGES['not-authenticated'] };
-  }
-  if (status === 404 || status === 403 || /HTTP (404|403)\b/.test(text)) {
-    return { ok: false, status: 'no-access', ...MESSAGES['no-access'] };
-  }
-  const timedOut = result && result.error && result.error.killed;
+/** 匿名请求的固定方法与请求头：没有任何凭据字段。 */
+function requestOptions(url, version) {
   return {
-    ok: false,
-    status: 'failed',
-    message: MESSAGES.failed.message,
-    detail: timedOut
-      ? '调用 gh 超时了，请检查网络后重试。'
-      : truncate(firstLine(stderr) || firstLine(stdout) || '未知错误', 200),
+    url,
+    method: 'GET',
+    headers: {
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': GITHUB_API_VERSION,
+      'User-Agent': `Halyard/${version || '0.0.0'}`,
+    },
   };
 }
 
-function defaultRun(command, args, options) {
-  return new Promise((resolve) => {
-    execFile(command, args, options, (error, stdout, stderr) => {
-      resolve({
-        code: error && typeof error.code === 'number' ? error.code : error ? 1 : 0,
-        stdout: String(stdout || ''),
-        stderr: String(stderr || ''),
-        error: error || null,
+function isRateLimited(headers, body) {
+  const remaining = headerValue(headers, 'x-ratelimit-remaining');
+  if (remaining !== undefined && Number(remaining) === 0) return true;
+  return /rate limit/i.test(String(body || ''));
+}
+
+function rateLimitDetail(headers) {
+  const base = MESSAGES['rate-limited'].detail;
+  const reset = Number(headerValue(headers, 'x-ratelimit-reset'));
+  if (!Number.isFinite(reset) || reset <= 0) return `${base}请稍后重试。`;
+  const at = new Date(reset * 1000);
+  if (Number.isNaN(at.getTime())) return `${base}请稍后重试。`;
+  const pad = (num) => String(num).padStart(2, '0');
+  return `${base}请在 ${pad(at.getHours())}:${pad(at.getMinutes())} 之后重试。`;
+}
+
+/** 把一次 HTTP 响应解释成「有 Release 列表」或「某种失败」。 */
+function interpretResponse(response) {
+  const status = Number(response && response.status) || 0;
+  const headers = (response && response.headers) || {};
+  const body = typeof (response && response.body) === 'string' ? response.body : '';
+
+  if (status === 200) {
+    let parsed;
+    try {
+      parsed = JSON.parse(body);
+    } catch (err) {
+      return failed(`GitHub 返回的内容不是合法的 JSON：${truncate(firstLine(body), 120)}`);
+    }
+    if (!Array.isArray(parsed)) return failed('GitHub 返回的 Release 列表格式不对。');
+    return { ok: true, releases: parsed };
+  }
+  if (status === 404) {
+    return { ok: false, status: 'no-access', message: MESSAGES['no-access'].message, detail: MESSAGES['no-access'].detail };
+  }
+  if ((status === 403 || status === 429) && isRateLimited(headers, body)) {
+    return { ok: false, status: 'rate-limited', message: MESSAGES['rate-limited'].message, detail: rateLimitDetail(headers) };
+  }
+  if (status >= 300 && status < 400) {
+    return failed(`GitHub 返回了重定向（HTTP ${status}），不跟随重定向，已按失败处理。`);
+  }
+  return failed(`GitHub 返回 HTTP ${status}。`);
+}
+
+/** 把请求阶段的错误（超时、超限、网络）解释成失败结果。 */
+function interpretError(err) {
+  const code = err && err.code;
+  const message = err && err.message ? err.message : String(err);
+  if (code === 'ERR_REQUEST_TIMEOUT') {
+    return failed(`请求 GitHub 超时（${err.reason === 'total' ? '总时间' : '空闲'}超时），请检查网络后重试。`);
+  }
+  if (code === 'ERR_BODY_TOO_LARGE') {
+    return failed(`GitHub 返回的响应体超过上限，已中止：${truncate(message, 120)}`);
+  }
+  return failed(truncate(message, 200) || '网络错误。');
+}
+
+function timeoutError(reason) {
+  const err = new Error('请求超时');
+  err.code = 'ERR_REQUEST_TIMEOUT';
+  err.reason = reason;
+  return err;
+}
+
+/** 真实的匿名 HTTPS 请求：不跟随重定向，空闲和总超时都会中止请求，响应体有上限。 */
+function defaultRequest(options) {
+  const impl = options.httpsImpl || https;
+  const { url, method, headers, idleTimeoutMs, totalTimeoutMs, maxBodyBytes } = options;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let totalTimer = null;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (totalTimer) clearTimeout(totalTimer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const request = impl.request(url, { method, headers }, (res) => {
+      const chunks = [];
+      let size = 0;
+      res.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > maxBodyBytes) {
+          const err = new Error(`响应体超过 ${maxBodyBytes} 字节`);
+          err.code = 'ERR_BODY_TOO_LARGE';
+          request.destroy();
+          if (typeof res.destroy === 'function') res.destroy();
+          finish(err);
+          return;
+        }
+        chunks.push(chunk);
       });
+      res.on('end', () => {
+        finish(null, { status: res.statusCode, headers: res.headers || {}, body: Buffer.concat(chunks).toString('utf8') });
+      });
+      res.on('error', (err) => finish(err));
     });
+
+    request.setTimeout(idleTimeoutMs, () => {
+      request.destroy();
+      finish(timeoutError('idle'));
+    });
+    totalTimer = setTimeout(() => {
+      request.destroy();
+      finish(timeoutError('total'));
+    }, totalTimeoutMs);
+    if (typeof totalTimer.unref === 'function') totalTimer.unref();
+
+    request.on('error', (err) => finish(err));
+    request.end();
   });
 }
 
 /**
- * 用 gh CLI 读 Release 元数据。
- * @param {{repo: {owner: string, repo: string}, pathEnv?: string, timeoutMs?: number, run?: Function}} options
+ * 匿名读取公开仓库的 Release 列表。
+ * @param {{repo: {owner: string, repo: string}, version?: string, request?: Function, httpsImpl?: object,
+ *          idleTimeoutMs?: number, totalTimeoutMs?: number, maxBodyBytes?: number}} options
  */
-function createGhTransport(options) {
+function createAnonymousTransport(options) {
   const opts = options || {};
-  const repo = opts.repo;
-  const run = opts.run || defaultRun;
-  const timeoutMs = opts.timeoutMs || DEFAULT_TIMEOUT_MS;
+  const request = opts.request || defaultRequest;
+  const idleTimeoutMs = opts.idleTimeoutMs || IDLE_TIMEOUT_MS;
+  const totalTimeoutMs = opts.totalTimeoutMs || TOTAL_TIMEOUT_MS;
+  const maxBodyBytes = opts.maxBodyBytes || MAX_BODY_BYTES;
 
   return {
-    kind: 'gh',
+    kind: 'https',
     async fetchReleases() {
-      const gh = findExecutable('gh', opts.pathEnv);
-      if (!gh) return { ok: false, status: 'no-gh', ...MESSAGES['no-gh'] };
-      const endpoint = `repos/${repo.owner}/${repo.repo}/releases?per_page=${MAX_RELEASES}`;
-      let result;
+      const url = releasesUrl(opts.repo);
+      if (!url) return failed('仓库信息不合法，已取消检查。');
+
+      let response;
       try {
-        result = await run(gh, ['api', '--include', endpoint], {
-          timeout: timeoutMs,
-          maxBuffer: 8 * 1024 * 1024,
-          env: Object.assign({}, process.env, { GH_PROMPT_DISABLED: '1', GH_PAGER: '', NO_COLOR: '1' }),
-        });
+        response = await request(
+          Object.assign(requestOptions(url, opts.version), {
+            idleTimeoutMs,
+            totalTimeoutMs,
+            maxBodyBytes,
+            httpsImpl: opts.httpsImpl,
+          })
+        );
       } catch (err) {
-        return {
-          ok: false,
-          status: 'failed',
-          message: MESSAGES.failed.message,
-          detail: truncate(err && err.message ? err.message : String(err), 200),
-        };
+        return interpretError(err);
       }
-      return interpretGhResult(result);
+      return interpretResponse(response);
     },
   };
 }
@@ -210,6 +270,8 @@ function pickLatestRelease(rawReleases) {
 /**
  * 端到端用的模拟传输：每次检查都重新读 fixture 文件，并把调用记到日志里。
  * 只在 HALYARD_E2E=1 时才会被主进程采用。
+ * fixture 形态：{ releases: [...] }、{ kind: 'http', status, headers, body }、
+ * { kind: 'error', code, reason, message }。
  */
 function createFixtureTransport(options) {
   const opts = options || {};
@@ -223,8 +285,16 @@ function createFixtureTransport(options) {
       if (opts.logFile) {
         appendFile(opts.logFile, `${JSON.stringify({ at: Date.now(), fixture: path.basename(opts.fixtureFile) })}\n`);
       }
-      if (raw && raw.kind === 'gh') {
-        return interpretGhResult({ code: raw.code, stdout: raw.stdout || '', stderr: raw.stderr || '' });
+      if (raw && raw.kind === 'http') {
+        const body =
+          raw.body === undefined ? '' : typeof raw.body === 'string' ? raw.body : JSON.stringify(raw.body);
+        return interpretResponse({ status: raw.status, headers: raw.headers || {}, body });
+      }
+      if (raw && raw.kind === 'error') {
+        const err = new Error(raw.message || '模拟的请求错误');
+        err.code = raw.code;
+        err.reason = raw.reason;
+        return interpretError(err);
       }
       return { ok: true, releases: (raw && raw.releases) || [] };
     },
@@ -232,12 +302,12 @@ function createFixtureTransport(options) {
 }
 
 module.exports = {
-  createGhTransport,
+  createAnonymousTransport,
   createFixtureTransport,
-  interpretGhResult,
+  defaultRequest,
+  interpretResponse,
+  interpretError,
   normalizeRelease,
   pickLatestRelease,
-  splitResponse,
-  httpStatus,
   MESSAGES,
 };
